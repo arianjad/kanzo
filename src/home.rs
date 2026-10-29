@@ -24,6 +24,10 @@ port = 4242
 # port can read and change the board, and use its MCP endpoint.
 listen = "127.0.0.1"
 
+# Extra names the board answers to, on any port and over https, for a proxy
+# in front of it such as `tailscale serve`. Only list names you control.
+# hosts = ["mybox.example.ts.net"]
+
 # Also serve MCP over HTTP at http://localhost:<port>/mcp, for agents
 # that cannot start `kanzo mcp` themselves.
 mcp_http = true
@@ -57,11 +61,18 @@ pub struct Config {
     #[serde(rename = "statuses")]
     _statuses: Option<toml::Value>,
     pub mcp_http: bool,
+    pub hosts: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { port: DEFAULT_PORT, listen: IpAddr::V4(Ipv4Addr::LOCALHOST), _statuses: None, mcp_http: true }
+        Self {
+            port: DEFAULT_PORT,
+            listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            _statuses: None,
+            mcp_http: true,
+            hosts: Vec::new(),
+        }
     }
 }
 

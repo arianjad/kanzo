@@ -49,7 +49,7 @@ pub async fn serve(home: Home, port: Option<u16>, open: bool) -> Result<()> {
         }
         Err(e) => return Err(e).context(format!("cannot listen on {listen} port {port}")),
     };
-    let guard = Guard::new(port, !listen.is_loopback());
+    let guard = Guard::new(port, !listen.is_loopback(), home.config.hosts.clone());
     println!("Kanzo board at {url}, data in {}", home.dir.display());
     if guard.lan {
         if let Some(name) = guard.names.iter().find(|n| n.ends_with(".local")) {
@@ -149,16 +149,19 @@ fn router(home: Home, guard: Guard, shutdown: CancellationToken) -> Router {
 ///
 /// DNS rebinding needs a domain name the attacker controls, so the board only
 /// accepts `localhost`, IP addresses and, when it listens on the network, this
-/// machine's own names. It never accepts other domain names.
+/// machine's own names. It never accepts other domain names, except the `hosts`
+/// set in config.toml.
 struct Guard {
     port: u16,
     lan: bool,
     /// This machine's names, like `pi` and `pi.local`; filled only when `lan`.
     names: Vec<String>,
+    /// Names from config.toml for a proxy in front of the board, on any port.
+    hosts: Vec<String>,
 }
 
 impl Guard {
-    fn new(port: u16, lan: bool) -> Self {
+    fn new(port: u16, lan: bool, hosts: Vec<String>) -> Self {
         let mut names = Vec::new();
         if lan {
             let run = |cmd: &str, args: &[&str]| {
@@ -180,7 +183,7 @@ impl Guard {
                 }
             }
         }
-        Self { port, lan, names }
+        Self { port, lan, names, hosts }
     }
 
     fn allows(&self, host: &str) -> bool {
@@ -188,10 +191,13 @@ impl Guard {
             Some((n, p)) if !p.contains(']') => (n, Some(p)),
             _ => (host, None),
         };
+        let name = name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        if self.hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+            return true;
+        }
         if port.is_some_and(|p| p.parse() != Ok(self.port)) {
             return false;
         }
-        let name = name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
         let ip = name.parse::<IpAddr>().ok();
         if name.eq_ignore_ascii_case("localhost") || ip.is_some_and(|ip| ip.is_loopback()) {
             return true;
@@ -207,11 +213,14 @@ async fn protect(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> R
     let ok = {
         let header = |name| req.headers().get(name).and_then(|h: &HeaderValue| h.to_str().ok());
         let host = header(header::HOST).unwrap_or("");
-        // The Origin a page from this board sends: http:// and the same host.
+        // The Origin a page from this board sends: http:// (https:// behind a proxy) and the same host.
         let same_origin = |o: &str| {
-            o.len() == host.len() + 7
-                && o.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
-                && o.as_bytes()[7..].eq_ignore_ascii_case(host.as_bytes())
+            let rest = match o.get(..8) {
+                Some(s) if s.eq_ignore_ascii_case("https://") => &o[8..],
+                _ if o.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) => &o[7..],
+                _ => return false,
+            };
+            rest.eq_ignore_ascii_case(host)
         };
         guard.allows(host) && header(header::ORIGIN).is_none_or(same_origin)
     };
@@ -716,7 +725,7 @@ mod tests {
 
     #[test]
     fn hosts() {
-        let local = Guard { port: 4242, lan: false, names: vec![] };
+        let local = Guard { port: 4242, lan: false, names: vec![], hosts: vec![] };
         for ok in ["localhost", "localhost:4242", "127.0.0.1:4242", "[::1]:4242", "LOCALHOST:4242"] {
             assert!(local.allows(ok), "{ok}");
         }
@@ -724,12 +733,20 @@ mod tests {
             assert!(!local.allows(bad), "{bad}");
         }
 
-        let lan = Guard { port: 4242, lan: true, names: vec!["pi".into(), "pi.local".into()] };
+        let lan = Guard { port: 4242, lan: true, names: vec!["pi".into(), "pi.local".into()], hosts: vec![] };
         for ok in ["localhost:4242", "192.168.1.5:4242", "[fe80::1]:4242", "pi.local:4242", "pi:4242", "PI.LOCAL."] {
             assert!(lan.allows(ok), "{ok}");
         }
         for bad in ["evil.com:4242", "pi.evil.com:4242", "192.168.1.5:80"] {
             assert!(!lan.allows(bad), "{bad}");
+        }
+
+        let proxied = Guard { port: 4242, lan: false, names: vec![], hosts: vec!["box.tail1.ts.net".into()] };
+        for ok in ["box.tail1.ts.net", "BOX.tail1.ts.net:443", "box.tail1.ts.net.", "localhost:4242"] {
+            assert!(proxied.allows(ok), "{ok}");
+        }
+        for bad in ["evil.box.tail1.ts.net", "tail1.ts.net", "100.67.160.59:4242"] {
+            assert!(!proxied.allows(bad), "{bad}");
         }
     }
 
