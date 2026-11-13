@@ -1,14 +1,15 @@
-//! All reads and writes of `kanzo.db`. Plain SQL, one short-lived connection per operation.
-//!
 //! The database uses a rollback journal (`journal_mode = TRUNCATE`), not WAL. With a
 //! connection per operation, WAL would set up and tear down its `-wal` and `-shm` files
 //! on every request; the rollback journal makes a read touch no extra files at all and
-//! measured about 3x faster per operation. Writes queue on the busy timeout.
+//! measured about 3x faster per operation.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
@@ -18,15 +19,11 @@ use serde::Serialize;
 /// only for a migration that older code can't live with, like a renamed column.
 const COMPATIBLE_FROM: usize = 4;
 
-/// Schema migrations, applied in order. Index + 1 is the `schema_version` they lead to.
 const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
-    // 2: a colour picked for the project; NULL leaves the board to choose one.
     "ALTER TABLE projects ADD COLUMN color TEXT;",
-    // 3: a task's tags, comma-separated (see `clean_tags`).
     "ALTER TABLE tasks ADD COLUMN tags TEXT NOT NULL DEFAULT '';",
-    // 4: any number of repos per project. Each repo belongs to one project. The old
-    // projects.repo column stays, empty: SQLite can only drop it by rebuilding the table.
+    // The old projects.repo column stays, empty: SQLite can only drop it by rebuilding the table.
     "CREATE TABLE project_repos (
          repo       TEXT PRIMARY KEY,
          project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE
@@ -36,7 +33,6 @@ const MIGRATIONS: &[&str] = &[
      UPDATE projects SET repo = NULL;
      CREATE TRIGGER project_repos_insert AFTER INSERT ON project_repos BEGIN UPDATE meta SET value = value + 1 WHERE key = 'changes'; END;
      CREATE TRIGGER project_repos_delete AFTER DELETE ON project_repos BEGIN UPDATE meta SET value = value + 1 WHERE key = 'changes'; END;",
-    // 5: images attached to a task, or to one of its comments; the files are in images/.
     "CREATE TABLE images (
          id         INTEGER PRIMARY KEY AUTOINCREMENT,
          task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -47,11 +43,19 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX images_by_task ON images(task_id);
      CREATE TRIGGER images_insert AFTER INSERT ON images BEGIN UPDATE meta SET value = value + 1 WHERE key = 'changes'; END;
      CREATE TRIGGER images_delete AFTER DELETE ON images BEGIN UPDATE meta SET value = value + 1 WHERE key = 'changes'; END;",
-    // 6: tasks for a person, which agents leave alone.
     "ALTER TABLE tasks ADD COLUMN human INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE tasks ADD COLUMN url TEXT NOT NULL DEFAULT '';",
+    "CREATE TABLE task_waits (
+         task_id     INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+         waits_on_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+         PRIMARY KEY (task_id, waits_on_id)
+     ) WITHOUT ROWID;
+     CREATE INDEX task_waits_by_blocker ON task_waits(waits_on_id);
+     CREATE TRIGGER task_waits_insert AFTER INSERT ON task_waits BEGIN UPDATE meta SET value = value + 1 WHERE key = 'changes'; END;
+     CREATE TRIGGER task_waits_delete AFTER DELETE ON task_waits BEGIN UPDATE meta SET value = value + 1 WHERE key = 'changes'; END;",
+    "ALTER TABLE projects ADD COLUMN position REAL;",
 ];
 
-/// The colours a project can be given; the board maps each name to a shade.
 const PROJECT_COLORS: &[&str] = &["gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"];
 
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
@@ -60,7 +64,6 @@ const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub enum Error {
     NotFound(String),
     Invalid(String),
-    /// Another process holds the data folder for longer than we wait, like a long `kanzo sync`.
     Busy(String),
     Db(rusqlite::Error),
 }
@@ -96,12 +99,9 @@ pub struct Project {
     pub id: i64,
     pub slug: String,
     pub name: String,
-    /// Linked GitHub repos as `owner/repo`, in the order they were linked.
     pub repos: Vec<String>,
-    /// One of `PROJECT_COLORS`, or `None` when never picked.
     pub color: Option<String>,
     pub created_at: String,
-    /// Tasks not in the last (done) column.
     pub open: i64,
     pub total: i64,
 }
@@ -112,22 +112,33 @@ pub struct Task {
     pub project: String,
     pub title: String,
     pub description: String,
-    /// Lowercase, without duplicates, in the order they were given.
     pub tags: Vec<String>,
-    /// Work for a person: agents leave it alone, and `next_task` never picks it.
+    /// A link to anything, like the task's pull request; empty when there is none.
+    pub url: String,
     pub human: bool,
     pub status: String,
     pub position: f64,
     pub created_at: String,
     pub updated_at: String,
     pub comments: i64,
+    /// The tasks this one waits on that aren't done yet. Left out when there are none, as on most tasks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<i64>,
 }
 
 impl Task {
-    /// How tasks are shown everywhere: `api#12`.
     pub fn key(&self) -> String {
         format!("{}#{}", self.project, self.id)
     }
+}
+
+/// A task another one waits on or blocks.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskLink {
+    pub id: i64,
+    pub project: String,
+    pub title: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,27 +150,25 @@ pub struct Comment {
     pub created_at: String,
 }
 
-/// An image attached to a task, or to one of its comments.
 #[derive(Debug, Clone, Serialize)]
 pub struct Image {
     pub id: i64,
     pub task_id: i64,
     pub comment_id: Option<i64>,
-    /// Its file name in the data folder's `images/`, like `6fec521a01297ab5.png`.
     pub file: String,
 }
 
-/// Fields of a task to change; `None` leaves a field as it is.
 #[derive(Debug, Default)]
 pub struct TaskPatch {
     pub title: Option<String>,
     pub description: Option<String>,
     pub status: Option<String>,
-    /// Moves the task to this project (by id).
     pub project_id: Option<i64>,
-    /// Comma-separated; replaces all the tags, and an empty string clears them.
     pub tags: Option<String>,
+    pub url: Option<String>,
     pub human: Option<bool>,
+    /// Task keys, comma-separated; it replaces the list.
+    pub waits_on: Option<String>,
 }
 
 /// What `Store::update_task` did with a patch.
@@ -188,18 +197,22 @@ impl Updated {
 /// there and move them to doing, and tasks in done count as done.
 const STATUSES: [&str; 4] = ["todo", "doing", "review", "done"];
 
-/// An optional column before todo, for tasks that agents leave alone.
+pub const DONE: &str = STATUSES[3];
+
 pub const BACKLOG: &str = "backlog";
+
+/// What a task shows besides its id, title and status; each can be turned off in Settings.
+const PROPERTIES: [&str; 9] =
+    ["description", "tags", "url", "human", "waiting", "created", "updated", "comments", "images"];
 
 pub struct Store {
     conn: Connection,
     statuses: Vec<String>,
-    /// Held while the connection is open; declared after `conn` so it is released after it closes.
+    /// Declared after `conn` so it is released after the connection closes.
     _lock: Option<std::fs::File>,
 }
 
 impl Store {
-    /// Opens the database. `lock` is kept until the store is dropped (see `Home::store`).
     pub fn open(path: &Path, lock: Option<std::fs::File>) -> Result<Self> {
         let conn = Connection::open(path)?;
         // The board and any number of agents share this file; wait instead of failing.
@@ -222,18 +235,11 @@ impl Store {
         &self.statuses
     }
 
-    fn done_status(&self) -> &str {
-        STATUSES[3]
-    }
-
-    /// Shows or hides the backlog column. It must be empty to hide it, or its
-    /// tasks would vanish from the board.
     pub fn set_backlog(&self, on: bool) -> Result<()> {
         self.write(|c| {
             let left: i64 = c.query_row("SELECT count(*) FROM tasks WHERE status = ?1", [BACKLOG], |r| r.get(0))?;
             if !on && left > 0 {
-                let tasks = if left == 1 { "task" } else { "tasks" };
-                return Err(Error::Invalid(format!("move the {left} {tasks} out of backlog first")));
+                return Err(Error::Invalid(format!("move the {left} {} out of backlog first", tasks(left))));
             }
             c.execute(
                 "INSERT INTO meta (key, value) VALUES ('backlog', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -245,8 +251,36 @@ impl Store {
         })
     }
 
-    /// Runs `f` in an immediate transaction, so concurrent writers queue up
-    /// on the busy timeout instead of failing halfway.
+    /// The properties turned off in Settings: off the board, and out of what agents get.
+    pub fn hidden_properties(&self) -> Result<Vec<String>> {
+        let hidden: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'hidden_properties'", [], |r| r.get(0))
+            .optional()?;
+        Ok(hidden.unwrap_or_default().split(',').filter(|p| !p.is_empty()).map(String::from).collect())
+    }
+
+    pub fn set_property(&self, property: &str, visible: bool) -> Result<()> {
+        if !PROPERTIES.contains(&property) {
+            return Err(Error::Invalid(format!("unknown property {property:?}")));
+        }
+        self.write(|c| {
+            let mut hidden = self.hidden_properties()?;
+            hidden.retain(|p| p != property);
+            if !visible {
+                hidden.push(property.to_string());
+            }
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ('hidden_properties', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [hidden.join(",")],
+            )?;
+            // Other open boards redraw their tasks.
+            c.execute("UPDATE meta SET value = value + 1 WHERE key = 'changes'", [])?;
+            Ok(())
+        })
+    }
+
+    /// Immediate, so concurrent writers queue up on the busy timeout instead of failing halfway.
     fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match f(&self.conn) {
@@ -261,8 +295,8 @@ impl Store {
         }
     }
 
-    /// Brings the schema up to date. Writes nothing when it already is, so starting
-    /// `kanzo mcp` for every agent session costs no disk write.
+    /// Writes nothing when up to date, so starting `kanzo mcp` for every agent session
+    /// costs no disk write.
     pub fn migrate(&self) -> Result<()> {
         let meta = |c: &Connection, key: &str| -> rusqlite::Result<Option<usize>> {
             Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, String>(0))
@@ -300,7 +334,6 @@ impl Store {
         })
     }
 
-    /// Bumped by triggers on every write; the board polls it.
     pub fn changes(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -308,7 +341,6 @@ impl Store {
             .query_row([], |r| r.get(0))?)
     }
 
-    /// The current time, in the same format as the stored timestamps.
     pub fn now(&self) -> Result<String> {
         Ok(self.conn.query_row(&format!("SELECT {NOW}"), [], |r| r.get(0))?)
     }
@@ -319,8 +351,6 @@ impl Store {
         self.conn.query_row("SELECT count(*) FROM meta", [], |r| r.get::<_, i64>(0))?;
         Ok(())
     }
-
-    // Projects
 
     const PROJECT_SELECT: &str = "SELECT p.id, p.slug, p.name,
             (SELECT group_concat(repo, ',' ORDER BY r.rowid) FROM project_repos r WHERE r.project_id = p.id),
@@ -343,15 +373,15 @@ impl Store {
     }
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
-        let sql = format!("{} ORDER BY p.slug", Self::PROJECT_SELECT);
+        let sql = format!("{} ORDER BY p.position IS NULL, p.position, p.slug", Self::PROJECT_SELECT);
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([self.done_status()], Self::project_row)?;
+        let rows = stmt.query_map([DONE], Self::project_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn project_where(&self, clause: &str, value: &str) -> Result<Option<Project>> {
         let sql = format!("{} WHERE {clause}", Self::PROJECT_SELECT);
-        Ok(self.conn.query_row(&sql, params![self.done_status(), value], Self::project_row).optional()?)
+        Ok(self.conn.query_row(&sql, params![DONE, value], Self::project_row).optional()?)
     }
 
     pub fn project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
@@ -365,7 +395,6 @@ impl Store {
         }
     }
 
-    /// Finds a project by slug, or by linked repo when given `owner/repo`.
     pub fn find_project(&self, name: &str) -> Result<Project> {
         let found = match self.project_by_slug(name)? {
             Some(p) => Some(p),
@@ -396,13 +425,14 @@ impl Store {
             n => n.to_string(),
         };
         let repo = repo.map(str::trim).filter(|r| !r.is_empty()).map(clean_repo).transpose()?;
-        if self.project_by_slug(&slug)?.is_some() {
-            return Err(Error::Invalid(format!("project {slug} already exists")));
-        }
-        if let Some(r) = &repo {
-            self.check_repo_free(r)?;
-        }
-        let created = self.write(|c| {
+        // Checked in the write's transaction, so nobody can take the slug or the repo in between.
+        self.write(|c| {
+            if self.project_by_slug(&slug)?.is_some() {
+                return Err(Error::Invalid(format!("project {slug} already exists")));
+            }
+            if let Some(r) = &repo {
+                self.check_repo_free(r)?;
+            }
             c.execute("INSERT INTO projects (slug, name) VALUES (?1, ?2)", params![slug, name])?;
             if let Some(r) = &repo {
                 c.execute(
@@ -411,36 +441,21 @@ impl Store {
                 )?;
             }
             Ok(())
-        });
-        match created {
-            // Someone created the same project or linked the repo between our checks and the insert.
-            Err(Error::Db(rusqlite::Error::SqliteFailure(e, _)))
-                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                Err(Error::Invalid(format!("project {slug} or its repo already exists")))
-            }
-            other => other,
-        }?;
+        })?;
         self.find_project(&slug)
     }
 
-    /// Links another repo to a project. Each repo belongs to one project.
     pub fn link_repo(&self, slug: &str, repo: &str) -> Result<Project> {
         let project = self.find_project(slug)?;
         let repo = clean_repo(repo)?;
         if project.repos.contains(&repo) {
             return Ok(project);
         }
-        self.check_repo_free(&repo)?;
-        match self
-            .conn
-            .execute("INSERT INTO project_repos (repo, project_id) VALUES (?1, ?2)", params![repo, project.id])
-        {
-            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
-                return Err(Error::Invalid(format!("repo {repo} is already linked to another project")));
-            }
-            other => other?,
-        };
+        self.write(|c| {
+            self.check_repo_free(&repo)?;
+            c.execute("INSERT INTO project_repos (repo, project_id) VALUES (?1, ?2)", params![repo, project.id])?;
+            Ok(())
+        })?;
         self.find_project(&project.slug)
     }
 
@@ -463,7 +478,6 @@ impl Store {
         }
     }
 
-    /// Renames a project. Its slug, and so its task keys like api#12, stay.
     pub fn rename_project(&self, slug: &str, name: &str) -> Result<Project> {
         let name = squash(name);
         if name.is_empty() {
@@ -483,7 +497,41 @@ impl Store {
         self.find_project(&project.slug)
     }
 
-    /// Deletes a project with all its tasks and their comments; returns the project as it was.
+    /// Before `before`, or last. A project never moved has no position and comes after those that
+    /// have one, by slug, so only a move that lands among those has to number them all.
+    pub fn move_project(&self, slug: &str, before: Option<&str>) -> Result<Project> {
+        let project = self.find_project(slug)?;
+        let before = before.map(|b| self.find_project(b)).transpose()?;
+        if before.as_ref().is_some_and(|b| b.id == project.id) {
+            return Ok(project);
+        }
+        self.write(|c| {
+            let mut others: Vec<(i64, Option<f64>)> = c
+                .prepare("SELECT id, position FROM projects WHERE id <> ?1 ORDER BY position IS NULL, position, slug")?
+                .query_map([project.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let at = before.and_then(|b| others.iter().position(|o| o.0 == b.id)).unwrap_or(others.len());
+            let position = match (at.checked_sub(1).map(|i| others[i].1), others.get(at).map(|o| o.1)) {
+                (None, Some(Some(next))) => Some(next - 1.0),
+                (None, _) => Some(1.0),
+                (Some(Some(prev)), Some(Some(next))) if next - prev >= 1e-9 => Some((prev + next) / 2.0),
+                (Some(Some(prev)), Some(None) | None) => Some(prev + 1.0),
+                _ => None,
+            };
+            let mut update = c.prepare("UPDATE projects SET position = ?1 WHERE id = ?2")?;
+            if let Some(position) = position {
+                update.execute(params![position, project.id])?;
+            } else {
+                others.insert(at, (project.id, None));
+                for (i, (id, _)) in others.iter().enumerate() {
+                    update.execute(params![(i + 1) as f64, id])?;
+                }
+            }
+            Ok(())
+        })?;
+        self.find_project(&project.slug)
+    }
+
     pub fn delete_project(&self, slug: &str) -> Result<Project> {
         let project = self.find_project(slug)?;
         // Tasks and comments go with it through ON DELETE CASCADE.
@@ -491,10 +539,9 @@ impl Store {
         Ok(project)
     }
 
-    // Tasks
-
     const TASK_SELECT: &str = "SELECT t.id, p.slug, t.title, t.description, t.status, t.position,
-            t.created_at, t.updated_at, (SELECT count(*) FROM comments c WHERE c.task_id = t.id), t.tags, t.human
+            t.created_at, t.updated_at, (SELECT count(*) FROM comments c WHERE c.task_id = t.id), t.tags, t.human,
+            t.url
         FROM tasks t JOIN projects p ON p.id = t.project_id";
 
     fn task_row(r: &Row) -> rusqlite::Result<Task> {
@@ -504,30 +551,49 @@ impl Store {
             title: r.get(2)?,
             description: r.get(3)?,
             tags: r.get::<_, String>(9)?.split(',').filter(|t| !t.is_empty()).map(String::from).collect(),
+            url: r.get(11)?,
             human: r.get(10)?,
             status: r.get(4)?,
             position: r.get(5)?,
             created_at: r.get(6)?,
             updated_at: r.get(7)?,
             comments: r.get(8)?,
+            waiting_on: Vec::new(),
         })
     }
 
-    /// Tasks in board order: by column as configured, then by position.
-    /// Tasks whose status is no longer in the config sort last.
+    /// One query for all of them, not a subquery per task: on a board of 3,000 tasks that took
+    /// /api/board from 5.3 ms to 7.3 ms even with nothing waiting. Now tasks pay only for actual links.
+    fn add_waiting(&self, tasks: &mut [Task]) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT w.task_id, w.waits_on_id FROM task_waits w JOIN tasks b ON b.id = w.waits_on_id
+             WHERE b.status <> 'done' ORDER BY w.waits_on_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut waiting: HashMap<i64, Vec<i64>> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            waiting.entry(r.get(0)?).or_default().push(r.get(1)?);
+        }
+        if !waiting.is_empty() {
+            for t in tasks {
+                t.waiting_on = waiting.remove(&t.id).unwrap_or_default();
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_tasks(&self, project_id: Option<i64>, status: Option<&str>) -> Result<Vec<Task>> {
         Ok(self.list_tasks_keeping_done(project_id, status, None)?.0)
     }
 
-    /// `list_tasks`, but of the done column, which only grows, just the newest `keep_done`
-    /// tasks, read from the database without the rest; also says how many were left out.
+    /// The done column only grows, so only its newest `keep_done` tasks are read.
     pub fn list_tasks_keeping_done(
         &self,
         project_id: Option<i64>,
         status: Option<&str>,
         keep_done: Option<usize>,
     ) -> Result<(Vec<Task>, usize)> {
-        let done = self.done_status();
+        let done = DONE;
         // SQLite reads a negative LIMIT as no limit.
         let limit = keep_done.map_or(-1, |n| n as i64);
         let sql = format!(
@@ -541,6 +607,7 @@ impl Store {
         let mut tasks: Vec<Task> = stmt
             .query_map(params![project_id, status, done, limit], Self::task_row)?
             .collect::<rusqlite::Result<_>>()?;
+        self.add_waiting(&mut tasks)?;
         let column = |t: &Task| self.statuses().iter().position(|s| *s == t.status).unwrap_or(usize::MAX);
         tasks.sort_by_key(column);
         let hidden = match keep_done {
@@ -557,40 +624,56 @@ impl Store {
         Ok((tasks, hidden))
     }
 
-    /// Tasks of any project whose key, title, description, tags or project hold every
-    /// word of `query`: open ones first, then the most recently changed. An empty query
-    /// gives the most recently changed tasks.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Task>> {
-        let words: Vec<String> = query.split_whitespace().take(10).map(|w| w.to_lowercase()).collect();
-        let mut sql = format!("{} WHERE 1", Self::TASK_SELECT);
-        for i in 0..words.len() {
-            sql.push_str(&format!(
-                " AND lower(p.slug || '#' || t.id || ' ' || t.title || ' ' || t.description || ' ' || t.tags) \
-                 LIKE ?{} ESCAPE '\\'",
-                i + 2
-            ));
-        }
-        sql.push_str(&format!(" ORDER BY t.status = ?1, t.updated_at DESC, t.id DESC LIMIT {limit}"));
-        let mut values: Vec<String> = vec![self.done_status().to_string()];
-        for w in &words {
-            let escaped = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-            values.push(format!("%{escaped}%"));
-        }
+    // SQLite's LIKE ignores case only for ASCII. Registered per query, not in open, because
+    // every operation opens a connection and only filters need this.
+    fn add_has_word(&self) -> Result<()> {
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        self.conn.create_scalar_function("has_word", 2, flags, |c| {
+            Ok(c.get_raw(0).as_str()?.to_lowercase().contains(c.get_raw(1).as_str()?))
+        })?;
+        Ok(())
+    }
+
+    pub fn search(&self, query: &str, limit: Option<usize>) -> Result<Vec<Task>> {
+        self.search_seeing(query, limit, &[])
+    }
+
+    /// Finds nothing through a property Settings hides from agents.
+    pub fn search_for_agent(&self, query: &str) -> Result<Vec<Task>> {
+        self.search_seeing(query, None, &self.hidden_properties()?)
+    }
+
+    fn search_seeing(&self, query: &str, limit: Option<usize>, hidden: &[String]) -> Result<Vec<Task>> {
+        self.add_has_word()?;
+        let filter = Filter::new(query, 2, hidden);
+        // SQLite reads a negative LIMIT as no limit.
+        let limit = limit.map_or(-1, |n| n as i64);
+        let sql = format!(
+            "{} WHERE 1{} ORDER BY t.status = ?1, t.updated_at DESC, t.id DESC LIMIT {limit}",
+            Self::TASK_SELECT,
+            filter.sql
+        );
+        let mut values: Vec<String> = vec![DONE.to_string()];
+        values.extend(filter.values);
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), Self::task_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut tasks: Vec<Task> = rows.collect::<rusqlite::Result<_>>()?;
+        self.add_waiting(&mut tasks)?;
+        Ok(tasks)
     }
 
     pub fn get_task(&self, id: i64) -> Result<Task> {
         let sql = format!("{} WHERE t.id = ?1", Self::TASK_SELECT);
-        self.conn
+        let mut task = self
+            .conn
             .prepare_cached(&sql)?
             .query_row([id], Self::task_row)
             .optional()?
-            .ok_or_else(|| Error::NotFound(format!("no task #{id}")))
+            .ok_or_else(|| Error::NotFound(format!("no task #{id}")))?;
+        task.waiting_on = self.task_links(id, false)?.into_iter().filter(|t| t.status != DONE).map(|t| t.id).collect();
+        Ok(task)
     }
 
-    /// Looks up `api#12`, `#12` or `12`. A project prefix must match the task's project.
     pub fn find_task(&self, key: &str) -> Result<Task> {
         let (slug, id) = parse_task_key(key)?;
         let task = self.get_task(id)?;
@@ -602,7 +685,7 @@ impl Store {
         Ok(task)
     }
 
-    fn check_status(&self, status: &str) -> Result<()> {
+    pub fn check_status(&self, status: &str) -> Result<()> {
         if self.statuses().iter().any(|s| s == status) {
             Ok(())
         } else {
@@ -619,32 +702,76 @@ impl Store {
         Ok(max.map_or(1.0, |m| m.floor() + 1.0))
     }
 
-    /// Adds a task at the bottom of todo; a shorthand for tests.
     #[cfg(test)]
-    pub fn create_task(&self, project_id: i64, title: &str, description: &str) -> Result<Task> {
-        self.create_task_in(project_id, None, title, description)
+    pub fn create_task(&self, project: i64, title: &str, description: &str) -> Result<Task> {
+        self.create_task_in(project, title, TaskPatch { description: Some(description.into()), ..Default::default() })
     }
 
-    /// Adds a task at the bottom of `status`, todo when left out.
-    pub fn create_task_in(
-        &self,
-        project_id: i64,
-        status: Option<&str>,
-        title: &str,
-        description: &str,
-    ) -> Result<Task> {
+    // One write, or an agent could take a task before it's human, or before it waits.
+    // Uses description, status, tags, human, waits_on.
+    pub fn create_task_in(&self, project_id: i64, title: &str, patch: TaskPatch) -> Result<Task> {
         let title = clean_title(title)?;
-        let status = status.unwrap_or(STATUSES[0]);
+        let status = patch.status.as_deref().unwrap_or(STATUSES[0]);
         self.check_status(status)?;
+        let description = patch.description.as_deref().unwrap_or("").trim();
+        let tags = clean_tags(patch.tags.as_deref().unwrap_or("")).join(",");
         let id = self.write(|c| {
             let position = Self::end_of_column(c, status, 0)?;
             c.execute(
-                "INSERT INTO tasks (project_id, title, description, status, position) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![project_id, title, description.trim(), status, position],
+                "INSERT INTO tasks (project_id, title, description, status, position, tags, human) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![project_id, title, description, status, position, tags, patch.human.unwrap_or(false)],
             )?;
-            Ok(c.last_insert_rowid())
+            let id = c.last_insert_rowid();
+            if let Some(keys) = &patch.waits_on {
+                self.set_waits(c, id, keys)?;
+            }
+            Ok(id)
         })?;
         self.get_task(id)
+    }
+
+    /// Replaces what a task waits on. Part of the task's write, so a refused list changes nothing.
+    fn set_waits(&self, c: &Connection, id: i64, keys: &str) -> Result<()> {
+        let mut ids = Vec::new();
+        for key in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            ids.push(self.find_task(key)?.id);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.iter().copied().eq(self.task_links(id, false)?.iter().map(|t| t.id)) {
+            return Ok(());
+        }
+        c.execute("DELETE FROM task_waits WHERE task_id = ?1", [id])?;
+        for other in ids {
+            let loops: bool = c.query_row(
+                "WITH RECURSIVE chain(id) AS (
+                     SELECT ?1 UNION SELECT w.waits_on_id FROM task_waits w JOIN chain ON w.task_id = chain.id
+                 ) SELECT EXISTS (SELECT 1 FROM chain WHERE id = ?2)",
+                [other, id],
+                |r| r.get(0),
+            )?;
+            if loops {
+                return Err(Error::Invalid(format!("#{id} can't wait on #{other}: that would make a loop")));
+            }
+            c.execute("INSERT INTO task_waits (task_id, waits_on_id) VALUES (?1, ?2)", [id, other])?;
+        }
+        c.execute(&format!("UPDATE tasks SET updated_at = {NOW} WHERE id = ?1"), [id])?;
+        Ok(())
+    }
+
+    /// What a task waits on, done or not, or with `blocks`, the tasks waiting on it.
+    pub fn task_links(&self, id: i64, blocks: bool) -> Result<Vec<TaskLink>> {
+        let (this, other) = if blocks { ("waits_on_id", "task_id") } else { ("task_id", "waits_on_id") };
+        let sql = format!(
+            "SELECT t.id, p.slug, t.title, t.status FROM task_waits w JOIN tasks t ON t.id = w.{other}
+             JOIN projects p ON p.id = t.project_id WHERE w.{this} = ?1 ORDER BY t.id"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map([id], |r| {
+            Ok(TaskLink { id: r.get(0)?, project: r.get(1)?, title: r.get(2)?, status: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Changes the fields `patch` has. With `seen`, the task as the caller last read it, a
@@ -652,27 +779,28 @@ impl Store {
     /// is, and the patch goes to a copy of it tagged `conflict`, with a comment on each.
     pub fn update_task(&self, id: i64, patch: TaskPatch, seen: Option<&Task>) -> Result<Updated> {
         let title = patch.title.as_deref().map(clean_title).transpose()?;
+        let url = patch.url.as_deref().map(clean_url).transpose()?;
         if let Some(s) = &patch.status {
             self.check_status(s)?;
         }
         self.write(|c| {
             let current = self.get_task(id)?;
             let fields = match seen.filter(|s| s.id == id) {
-                Some(seen) => Self::conflicts(c, &current, seen, &patch, title.as_deref())?,
+                Some(seen) => Self::conflicts(c, &current, seen, &patch, title.as_deref(), url.as_deref())?,
                 None => Vec::new(),
             };
             if fields.is_empty() {
-                Self::apply(c, id, &current.status, &patch, title.as_deref())?;
+                self.apply(c, id, &current.status, &patch, title.as_deref(), url.as_deref())?;
                 return Ok(Updated::Applied(self.get_task(id)?));
             }
             let position = Self::end_of_column(c, &current.status, 0)?;
             c.execute(
-                "INSERT INTO tasks (project_id, title, description, tags, human, status, position)
-                 SELECT project_id, title, description, tags, human, status, ?2 FROM tasks WHERE id = ?1",
+                "INSERT INTO tasks (project_id, title, description, tags, human, status, position, url)
+                 SELECT project_id, title, description, tags, human, status, ?2, url FROM tasks WHERE id = ?1",
                 params![id, position],
             )?;
             let copy = c.last_insert_rowid();
-            Self::apply(c, copy, &current.status, &patch, title.as_deref())?;
+            self.apply(c, copy, &current.status, &patch, title.as_deref(), url.as_deref())?;
             let tags = self.get_task(copy)?.tags.join(",");
             c.execute(
                 "UPDATE tasks SET tags = ?1 WHERE id = ?2",
@@ -700,6 +828,7 @@ impl Store {
         seen: &Task,
         patch: &TaskPatch,
         title: Option<&str>,
+        url: Option<&str>,
     ) -> Result<Vec<&'static str>> {
         fn clash<T: PartialEq + ?Sized>(seen: &T, current: &T, new: &T) -> bool {
             current != seen && current != new
@@ -726,39 +855,34 @@ impl Store {
                     && clash(seen.project.as_str(), &current.project, slug.as_deref().unwrap_or("")),
             ),
             ("human", patch.human.is_some_and(|h| clash(&seen.human, &current.human, &h))),
+            ("url", url.is_some_and(|u| clash(seen.url.as_str(), &current.url, u))),
         ];
         Ok(found.into_iter().filter(|(_, clashes)| *clashes).map(|(name, _)| name).collect())
     }
 
     /// Writes `patch` to task `id`, whose status is now `status`.
-    fn apply(c: &Connection, id: i64, status: &str, patch: &TaskPatch, title: Option<&str>) -> Result<()> {
-        if let Some(title) = title {
-            c.execute(&format!("UPDATE tasks SET title = ?1, updated_at = {NOW} WHERE id = ?2"), params![title, id])?;
-        }
-        if let Some(p) = patch.project_id {
-            c.execute(
-                &format!("UPDATE tasks SET project_id = ?1, updated_at = {NOW} WHERE id = ?2 AND project_id <> ?1"),
-                params![p, id],
-            )?;
-        }
-        if let Some(human) = patch.human {
-            c.execute(
-                &format!("UPDATE tasks SET human = ?1, updated_at = {NOW} WHERE id = ?2 AND human <> ?1"),
-                params![human, id],
-            )?;
-        }
-        if let Some(t) = &patch.tags {
-            c.execute(
-                &format!("UPDATE tasks SET tags = ?1, updated_at = {NOW} WHERE id = ?2"),
-                params![clean_tags(t).join(","), id],
-            )?;
-        }
-        if let Some(d) = &patch.description {
-            c.execute(
-                &format!("UPDATE tasks SET description = ?1, updated_at = {NOW} WHERE id = ?2"),
-                params![d.trim(), id],
-            )?;
-        }
+    fn apply(
+        &self,
+        c: &Connection,
+        id: i64,
+        status: &str,
+        patch: &TaskPatch,
+        title: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<()> {
+        // Only what the patch changes is written, and only then is the task newer.
+        let tags = patch.tags.as_deref().map(|t| clean_tags(t).join(","));
+        c.execute(
+            &format!(
+                "UPDATE tasks SET title = coalesce(?1, title), project_id = coalesce(?2, project_id),
+                   human = coalesce(?3, human), tags = coalesce(?4, tags),
+                   description = coalesce(?5, description), url = coalesce(?7, url), updated_at = {NOW}
+                 WHERE id = ?6 AND (coalesce(?1, title), coalesce(?2, project_id), coalesce(?3, human),
+                   coalesce(?4, tags), coalesce(?5, description), coalesce(?7, url))
+                   <> (title, project_id, human, tags, description, url)"
+            ),
+            params![title, patch.project_id, patch.human, tags, patch.description.as_deref().map(str::trim), id, url],
+        )?;
         if let Some(s) = &patch.status
             && s != status
         {
@@ -768,56 +892,99 @@ impl Store {
                 params![s, position, id],
             )?;
         }
+        if let Some(keys) = &patch.waits_on {
+            self.set_waits(c, id, keys)?;
+        }
         Ok(())
     }
 
-    /// Moves a task to `status`, just above task `before`, or to the bottom when `before` is `None`.
-    pub fn move_task(&self, id: i64, status: &str, before: Option<i64>) -> Result<Task> {
-        self.check_status(status)?;
+    /// In one write: all or nothing, and about 60 times faster than one write per task. Tags are
+    /// added and removed, not replaced, so each task keeps its others.
+    pub fn update_tasks(&self, ids: &[i64], status: Option<&str>, add_tags: &str, remove_tags: &str) -> Result<()> {
+        if let Some(s) = status {
+            self.check_status(s)?;
+        }
+        let (add, remove) = (clean_tags(add_tags), clean_tags(remove_tags));
         self.write(|c| {
-            let current = self.get_task(id)?;
-            let before = before.filter(|b| *b != id);
-            // The task to go above, with its position, if it's in that column.
-            let anchor: Option<(i64, f64)> = match before {
-                Some(b) => c
-                    .query_row("SELECT position FROM tasks WHERE id = ?1 AND status = ?2", params![b, status], |r| {
-                        r.get(0)
-                    })
-                    .optional()?
-                    .map(|p| (b, p)),
-                None => None,
-            };
-            let position = match anchor {
-                None => Self::end_of_column(c, status, id)?,
-                Some((before, mut next)) => {
-                    let prev_of = |next: f64| -> Result<Option<f64>> {
-                        Ok(c.query_row(
-                            "SELECT max(position) FROM tasks WHERE status = ?1 AND position < ?2 AND id <> ?3",
-                            params![status, next, id],
-                            |r| r.get(0),
-                        )?)
-                    };
-                    let mut prev = prev_of(next)?;
-                    if prev.is_some_and(|p| next - p < 1e-9) {
-                        // Out of room between two neighbours: renumber the column 1, 2, 3...
-                        Self::renumber(c, status)?;
-                        next = c.query_row("SELECT position FROM tasks WHERE id = ?1", [before], |r| r.get(0))?;
-                        prev = prev_of(next)?;
-                    }
-                    match prev {
-                        Some(p) => (p + next) / 2.0,
-                        None => next - 1.0,
+            for &id in ids {
+                let task = self.get_task(id)?;
+                let mut tags = task.tags.clone();
+                tags.retain(|t| !remove.contains(t));
+                for tag in &add {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
                     }
                 }
-            };
-            let touched = if current.status != status { format!(", updated_at = {NOW}") } else { String::new() };
-            c.execute(
-                &format!("UPDATE tasks SET status = ?1, position = ?2{touched} WHERE id = ?3"),
-                params![status, position, id],
-            )?;
+                if tags != task.tags {
+                    c.execute(
+                        &format!("UPDATE tasks SET tags = ?1, updated_at = {NOW} WHERE id = ?2"),
+                        params![tags.join(","), id],
+                    )?;
+                }
+                if let Some(s) = status.filter(|s| *s != task.status) {
+                    let position = Self::end_of_column(c, s, id)?;
+                    c.execute(
+                        &format!("UPDATE tasks SET status = ?1, position = ?2, updated_at = {NOW} WHERE id = ?3"),
+                        params![s, position, id],
+                    )?;
+                }
+            }
             Ok(())
-        })?;
+        })
+    }
+
+    pub fn move_task(&self, id: i64, status: &str, before: Option<i64>) -> Result<Task> {
+        self.check_status(status)?;
+        self.write(|c| self.place(c, id, status, before))?;
         self.get_task(id)
+    }
+
+    /// In one write, so nobody sees the group half moved. They keep the order of `ids`.
+    pub fn move_tasks(&self, ids: &[i64], status: &str, before: Option<i64>) -> Result<()> {
+        self.check_status(status)?;
+        let before = before.filter(|b| !ids.contains(b));
+        self.write(|c| ids.iter().try_for_each(|&id| self.place(c, id, status, before)))
+    }
+
+    fn place(&self, c: &Connection, id: i64, status: &str, before: Option<i64>) -> Result<()> {
+        let current = self.get_task(id)?;
+        let before = before.filter(|b| *b != id);
+        let anchor: Option<(i64, f64)> = match before {
+            Some(b) => c
+                .query_row("SELECT position FROM tasks WHERE id = ?1 AND status = ?2", params![b, status], |r| r.get(0))
+                .optional()?
+                .map(|p| (b, p)),
+            None => None,
+        };
+        let position = match anchor {
+            None => Self::end_of_column(c, status, id)?,
+            Some((before, mut next)) => {
+                let prev_of = |next: f64| -> Result<Option<f64>> {
+                    Ok(c.query_row(
+                        "SELECT max(position) FROM tasks WHERE status = ?1 AND position < ?2 AND id <> ?3",
+                        params![status, next, id],
+                        |r| r.get(0),
+                    )?)
+                };
+                let mut prev = prev_of(next)?;
+                if prev.is_some_and(|p| next - p < 1e-9) {
+                    // Out of float room between two neighbours.
+                    Self::renumber(c, status)?;
+                    next = c.query_row("SELECT position FROM tasks WHERE id = ?1", [before], |r| r.get(0))?;
+                    prev = prev_of(next)?;
+                }
+                match prev {
+                    Some(p) => (p + next) / 2.0,
+                    None => next - 1.0,
+                }
+            }
+        };
+        let touched = if current.status != status { format!(", updated_at = {NOW}") } else { String::new() };
+        c.execute(
+            &format!("UPDATE tasks SET status = ?1, position = ?2{touched} WHERE id = ?3"),
+            params![status, position, id],
+        )?;
+        Ok(())
     }
 
     fn renumber(c: &Connection, status: &str) -> Result<()> {
@@ -832,19 +999,42 @@ impl Store {
         Ok(())
     }
 
-    /// Takes the top task of todo that isn't for a person, and moves it to the bottom
-    /// of doing.
+    #[cfg(test)]
     pub fn next_task(&self, project_id: Option<i64>) -> Result<Option<Task>> {
-        let [from, to, ..] = STATUSES;
+        self.next_task_matching(project_id, "")
+    }
+
+    /// The todo tasks for agents that match `query`, from FROM on, with its values.
+    fn agents_todo(&self, project_id: Option<i64>, query: &str) -> Result<(String, Vec<Value>)> {
+        let filter = if query.trim().is_empty() {
+            Filter::default()
+        } else {
+            self.add_has_word()?;
+            Filter::new(query, 3, &self.hidden_properties()?)
+        };
+        let sql = format!(
+            "FROM tasks t JOIN projects p ON p.id = t.project_id
+             WHERE t.status = ?1 AND t.human = 0 AND (?2 IS NULL OR t.project_id = ?2){}",
+            filter.sql
+        );
+        let mut values: Vec<Value> = vec![STATUSES[0].to_string().into(), project_id.into()];
+        values.extend(filter.values.into_iter().map(Value::from));
+        Ok((sql, values))
+    }
+
+    /// How many tasks `next_task` skips because they wait on others.
+    pub fn waiting_in_todo(&self, project_id: Option<i64>, query: &str) -> Result<i64> {
+        let (todo, values) = self.agents_todo(project_id, query)?;
+        let sql = format!("SELECT count(*) {todo} AND {WAITING}");
+        Ok(self.conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?)
+    }
+
+    pub fn next_task_matching(&self, project_id: Option<i64>, query: &str) -> Result<Option<Task>> {
+        let (todo, values) = self.agents_todo(project_id, query)?;
+        let to = STATUSES[1];
         let id = self.write(|c| {
-            let id: Option<i64> = c
-                .query_row(
-                    "SELECT id FROM tasks WHERE status = ?1 AND human = 0 AND (?2 IS NULL OR project_id = ?2) \
-                     ORDER BY position LIMIT 1",
-                    params![from, project_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let sql = format!("SELECT t.id {todo} AND NOT {WAITING} ORDER BY t.position LIMIT 1");
+            let id: Option<i64> = c.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0)).optional()?;
             if let Some(id) = id {
                 let position = Self::end_of_column(c, to, id)?;
                 c.execute(
@@ -857,37 +1047,39 @@ impl Store {
         id.map(|id| self.get_task(id)).transpose()
     }
 
-    /// Deletes a task and its comments; returns the task as it was.
     pub fn delete_task(&self, id: i64) -> Result<Task> {
         let task = self.get_task(id)?;
         self.conn.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
         Ok(task)
     }
 
-    // Comments
+    pub fn delete_tasks(&self, ids: &[i64]) -> Result<()> {
+        self.write(|c| {
+            for id in ids {
+                c.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+            }
+            Ok(())
+        })
+    }
 
     pub fn list_comments(&self, task_id: i64) -> Result<Vec<Comment>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, task_id, author, body, created_at FROM comments WHERE task_id = ?1 ORDER BY id",
-        )?;
+        let mut stmt = self.conn.prepare_cached(&format!("{} WHERE task_id = ?1 ORDER BY id", Self::COMMENT_SELECT))?;
         let rows = stmt.query_map([task_id], Self::comment_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    const COMMENT_SELECT: &str = "SELECT id, task_id, author, body, created_at FROM comments";
 
     fn comment_row(r: &Row) -> rusqlite::Result<Comment> {
         Ok(Comment { id: r.get(0)?, task_id: r.get(1)?, author: r.get(2)?, body: r.get(3)?, created_at: r.get(4)? })
     }
 
-    /// Adds a comment, with the images (files already in `images/`) attached to it.
-    /// A comment needs text, an image, or both.
     pub fn add_comment(&self, task_id: i64, author: &str, body: &str, images: &[String]) -> Result<Comment> {
         let body = body.trim();
         if body.is_empty() && images.is_empty() {
             return Err(Error::Invalid("comment body is empty".into()));
         }
-        if let Some(bad) = images.iter().find(|f| !valid_image_file(f)) {
-            return Err(Error::Invalid(format!("{bad:?} is not an image Kanzo saved")));
-        }
+        images.iter().try_for_each(|f| check_image(f))?;
         let author = match author.trim() {
             "" => "me",
             a => a,
@@ -910,61 +1102,55 @@ impl Store {
 
     fn get_comment(&self, id: i64) -> Result<Comment> {
         self.conn
-            .query_row(
-                "SELECT id, task_id, author, body, created_at FROM comments WHERE id = ?1",
-                [id],
-                Self::comment_row,
-            )
+            .query_row(&format!("{} WHERE id = ?1", Self::COMMENT_SELECT), [id], Self::comment_row)
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("no comment {id}")))
     }
 
-    /// Deletes a comment; returns it as it was.
     pub fn delete_comment(&self, id: i64) -> Result<Comment> {
         let comment = self.get_comment(id)?;
         self.conn.execute("DELETE FROM comments WHERE id = ?1", [id])?;
         Ok(comment)
     }
 
-    // Images
-
-    /// Attaches an image, already saved in `images/`, to a task.
     pub fn add_image(&self, task_id: i64, file: &str) -> Result<Image> {
-        if !valid_image_file(file) {
-            return Err(Error::Invalid(format!("{file:?} is not an image Kanzo saved")));
-        }
+        check_image(file)?;
         self.get_task(task_id)?;
         self.conn.execute("INSERT INTO images (task_id, file) VALUES (?1, ?2)", params![task_id, file])?;
         Ok(Image { id: self.conn.last_insert_rowid(), task_id, comment_id: None, file: file.into() })
     }
 
-    /// The images of a task and of its comments, oldest first.
     pub fn list_images(&self, task_id: i64) -> Result<Vec<Image>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT id, task_id, comment_id, file FROM images WHERE task_id = ?1 ORDER BY id")?;
+        let mut stmt = self.conn.prepare_cached(&format!("{} WHERE task_id = ?1 ORDER BY id", Self::IMAGE_SELECT))?;
         let rows = stmt.query_map([task_id], Self::image_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    const IMAGE_SELECT: &str = "SELECT id, task_id, comment_id, file FROM images";
 
     fn image_row(r: &Row) -> rusqlite::Result<Image> {
         Ok(Image { id: r.get(0)?, task_id: r.get(1)?, comment_id: r.get(2)?, file: r.get(3)? })
     }
 
-    /// Removes an image from its task or comment; returns it as it was.
     pub fn delete_image(&self, id: i64) -> Result<Image> {
         let image = self
             .conn
-            .query_row("SELECT id, task_id, comment_id, file FROM images WHERE id = ?1", [id], Self::image_row)
+            .query_row(&format!("{} WHERE id = ?1", Self::IMAGE_SELECT), [id], Self::image_row)
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("no image {id}")))?;
         self.conn.execute("DELETE FROM images WHERE id = ?1", [id])?;
         Ok(image)
     }
 
-    /// The image files attached to one image, comment, task (with its comments) or project.
     pub fn image_files(&self, of: ImagesOf) -> Result<Vec<String>> {
         let (sql, id) = match of {
+            ImagesOf::Tasks(ids) => {
+                let mut files = Vec::new();
+                for id in ids {
+                    files.extend(self.image_files(ImagesOf::Task(id))?);
+                }
+                return Ok(files);
+            }
             ImagesOf::Image(id) => ("SELECT file FROM images WHERE id = ?1", id),
             ImagesOf::Comment(id) => ("SELECT DISTINCT file FROM images WHERE comment_id = ?1", id),
             ImagesOf::Task(id) => ("SELECT DISTINCT file FROM images WHERE task_id = ?1", id),
@@ -977,7 +1163,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Of `files`, those no task or comment uses any more.
     pub fn unused_images(&self, files: Vec<String>) -> Result<Vec<String>> {
         let mut used = self.conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM images WHERE file = ?1)")?;
         let mut unused = Vec::new();
@@ -990,24 +1175,34 @@ impl Store {
     }
 }
 
-/// Whose images `Store::image_files` lists.
 pub enum ImagesOf {
     Image(i64),
     Comment(i64),
     Task(i64),
+    Tasks(Vec<i64>),
     Project(i64),
 }
 
-/// The name Kanzo gives a saved image: 16 hex digits and its type, like `6fec521a01297ab5.png`.
+pub const IMAGE_TYPES: [(&str, &str); 4] =
+    [("png", "image/png"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp")];
+
+pub fn tasks(n: i64) -> &'static str {
+    if n == 1 { "task" } else { "tasks" }
+}
+
 pub fn valid_image_file(file: &str) -> bool {
     match file.split_once('.') {
         Some((hash, ext)) => {
             hash.len() == 16
                 && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && ["png", "jpg", "gif", "webp"].contains(&ext)
+                && IMAGE_TYPES.iter().any(|(e, _)| *e == ext)
         }
         None => false,
     }
+}
+
+fn check_image(file: &str) -> Result<()> {
+    if valid_image_file(file) { Ok(()) } else { Err(Error::Invalid(format!("{file:?} is not an image Kanzo saved"))) }
 }
 
 fn valid_slug(s: &str) -> bool {
@@ -1018,7 +1213,6 @@ fn valid_slug(s: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// `2026-10-25T09:30:00Z` -> `2026-10-25 09:30 UTC`.
 pub fn short_time(ts: &str) -> String {
     match (ts.get(..10), ts.get(11..16)) {
         (Some(d), Some(t)) => format!("{d} {t} UTC"),
@@ -1026,7 +1220,167 @@ pub fn short_time(ts: &str) -> String {
     }
 }
 
-/// `" Bug, UI,bug ,, needs  review"` -> `["bug", "ui", "needs review"]`.
+const COMMENT_COUNT: &str = "(SELECT count(*) FROM comments WHERE task_id = t.id)";
+const IMAGE_COUNT: &str = "(SELECT count(*) FROM images WHERE task_id = t.id)";
+/// Computed, never stored: reopening a task blocks what waits on it again, with nothing to keep in step.
+const WAITING: &str = "EXISTS (SELECT 1 FROM task_waits w JOIN tasks b ON b.id = w.waits_on_id
+    WHERE w.task_id = t.id AND b.status <> 'done')";
+const QUALIFIERS: [&str; 15] = [
+    "tag",
+    "status",
+    "project",
+    "title",
+    "description",
+    "url",
+    "comment",
+    "id",
+    "comments",
+    "images",
+    "created",
+    "updated",
+    "is",
+    "has",
+    "no",
+];
+
+/// A query as SQL to add to a WHERE clause: every part must match. A part is a word,
+/// `"some words"`, or a qualifier from the README's table, which `-` negates. Anything that
+/// isn't a complete qualifier, like `http://x` or `created:soon`, is a word.
+#[derive(Default)]
+struct Filter {
+    sql: String,
+    values: Vec<String>,
+    first: usize,
+}
+
+impl Filter {
+    fn new(query: &str, first: usize, hidden: &[String]) -> Self {
+        let mut filter = Self { first, ..Default::default() };
+        for (part, quoted) in query_parts(query).into_iter().take(10) {
+            let part = part.to_lowercase();
+            let qualifier = if quoted { None } else { filter.qualifier(&part, hidden) };
+            let clause = qualifier.unwrap_or_else(|| filter.word(&part, hidden));
+            if !clause.is_empty() {
+                filter.sql.push_str(&format!(" AND {clause}"));
+            }
+        }
+        filter
+    }
+
+    fn bind(&mut self, value: &str) -> String {
+        self.values.push(value.to_string());
+        format!("?{}", self.first + self.values.len() - 1)
+    }
+
+    fn word(&mut self, word: &str, hidden: &[String]) -> String {
+        let seen = |property: &str| !hidden.iter().any(|h| h == property);
+        let n = self.bind(word);
+        let mut text = String::from("p.slug || '#' || t.id || ' ' || t.title");
+        if seen("description") {
+            text.push_str(" || ' ' || t.description");
+        }
+        if seen("tags") {
+            text.push_str(" || ' ' || t.tags");
+        }
+        let mut sql = format!("has_word({text}, {n})");
+        if seen("comments") {
+            sql.push_str(&format!(" OR t.id IN (SELECT task_id FROM comments WHERE has_word(body, {n}))"));
+        }
+        format!("({sql})")
+    }
+
+    /// `None` when `part` is a plain word. Empty while its value is still being typed.
+    fn qualifier(&mut self, part: &str, hidden: &[String]) -> Option<String> {
+        let (negated, part) = part.strip_prefix('-').map_or((false, part), |rest| (true, rest));
+        let (name, value) = part.split_once(':')?;
+        let property = match name {
+            "tag" => "tags",
+            "comment" => "comments",
+            "is" | "has" | "no" => value,
+            other => other,
+        };
+        if hidden.iter().any(|h| h == property) {
+            return None;
+        }
+        if value.is_empty() && QUALIFIERS.contains(&name) {
+            return Some(String::new());
+        }
+        let sql = match (name, value) {
+            ("tag", tag) => format!("has_word(',' || t.tags || ',', {})", self.bind(&format!(",{tag},"))),
+            ("status", status) => format!("t.status = {}", self.bind(status)),
+            ("project", slug) => format!("p.slug = {}", self.bind(slug)),
+            ("title", word) => format!("has_word(t.title, {})", self.bind(word)),
+            ("description", word) => format!("has_word(t.description, {})", self.bind(word)),
+            ("url", word) => format!("has_word(t.url, {})", self.bind(word)),
+            ("comment", word) => {
+                format!("t.id IN (SELECT task_id FROM comments WHERE has_word(body, {}))", self.bind(word))
+            }
+            ("id", range) => range_sql("t.id", range, number)?,
+            ("comments", range) => range_sql(COMMENT_COUNT, range, number)?,
+            ("images", range) => range_sql(IMAGE_COUNT, range, number)?,
+            ("created", range) => range_sql("substr(t.created_at, 1, 10)", range, date)?,
+            ("updated", range) => range_sql("substr(t.updated_at, 1, 10)", range, date)?,
+            ("is", "human") => "t.human".to_string(),
+            ("is", "waiting") => WAITING.to_string(),
+            ("has" | "no", "description") => "t.description <> ''".to_string(),
+            ("has" | "no", "tags") => "t.tags <> ''".to_string(),
+            ("has" | "no", "url") => "t.url <> ''".to_string(),
+            ("has" | "no", "comments") => format!("{COMMENT_COUNT} > 0"),
+            ("has" | "no", "images") => format!("{IMAGE_COUNT} > 0"),
+            _ => return None,
+        };
+        Some(if negated != (name == "no") { format!("NOT ({sql})") } else { sql })
+    }
+}
+
+/// Splits on spaces outside double quotes, and drops the quotes: `tag:"needs review"` is one
+/// part. True when the part starts with a quote, which makes it a word whatever it says.
+fn query_parts(query: &str) -> Vec<(String, bool)> {
+    let mut parts = Vec::new();
+    let (mut part, mut quoted, mut starts_quoted) = (String::new(), false, false);
+    for c in query.chars() {
+        match c {
+            '"' => {
+                starts_quoted |= part.is_empty() && !quoted;
+                quoted = !quoted;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !part.is_empty() {
+                    parts.push((std::mem::take(&mut part), starts_quoted));
+                }
+                starts_quoted = false;
+            }
+            c => part.push(c),
+        }
+    }
+    if !part.is_empty() {
+        parts.push((part, starts_quoted));
+    }
+    parts
+}
+
+/// `5`, `>5`, `>=5`, `<5`, `<=5` or `5..9`. `side` only lets through what's safe in SQL.
+fn range_sql(column: &str, range: &str, side: fn(&str) -> Option<String>) -> Option<String> {
+    if let Some((from, to)) = range.split_once("..") {
+        return Some(format!("{column} BETWEEN {} AND {}", side(from)?, side(to)?));
+    }
+    for op in [">=", "<=", ">", "<"] {
+        if let Some(rest) = range.strip_prefix(op) {
+            return Some(format!("{column} {op} {}", side(rest)?));
+        }
+    }
+    Some(format!("{column} = {}", side(range)?))
+}
+
+fn number(text: &str) -> Option<String> {
+    text.parse::<i64>().ok().map(|n| n.to_string())
+}
+
+fn date(text: &str) -> Option<String> {
+    let dashes = |i: usize, b: u8| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() };
+    (text.len() == 10 && text.bytes().enumerate().all(|(i, b)| dashes(i, b))).then(|| format!("'{text}'"))
+}
+
 fn clean_tags(input: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     for tag in input.split(',') {
@@ -1038,11 +1392,26 @@ fn clean_tags(input: &str) -> Vec<String> {
     tags
 }
 
+/// Any site will do, but only http and https: the board makes it a link people click.
+fn clean_url(input: &str) -> Result<String> {
+    let url = input.trim();
+    if url.is_empty() {
+        return Ok(String::new());
+    }
+    let host = url
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
+    if host.is_none_or(str::is_empty) || url.chars().any(char::is_whitespace) {
+        return Err(Error::Invalid(format!("URL {url:?} should start with http:// or https://")));
+    }
+    Ok(url.to_string())
+}
+
 fn clean_repo(repo: &str) -> Result<String> {
     repo_from_url(repo).ok_or_else(|| Error::Invalid(format!("repo {:?} should look like owner/repo", repo.trim())))
 }
 
-/// `"  a   b "` -> `"a b"`: words joined by single spaces.
 fn squash(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for word in s.split_whitespace() {
@@ -1062,7 +1431,6 @@ fn clean_title(title: &str) -> Result<String> {
     Ok(title)
 }
 
-/// Splits `api#12`, `#12` or `12` into an optional project slug and the task id.
 fn parse_task_key(key: &str) -> Result<(Option<String>, i64)> {
     let key = key.trim();
     let (slug, num) = match key.rsplit_once('#') {
@@ -1076,28 +1444,23 @@ fn parse_task_key(key: &str) -> Result<(Option<String>, i64)> {
     Ok((slug, id))
 }
 
-/// Normalises a GitHub repo given as `owner/repo` or as any git remote URL
-/// (`https://github.com/owner/repo.git`, `git@github.com:owner/repo`, ...) to lowercase `owner/repo`.
-/// A browser URL like `https://github.com/owner/repo/tree/main` gives `owner/repo` too.
 pub fn repo_from_url(input: &str) -> Option<String> {
     let s = input.trim();
-    let (path, bare) = if let Some((_, rest)) = s.split_once("://") {
-        // scheme://[user@]host[:port]/owner/repo...
-        (rest.split_once('/')?.1, false)
-    } else if let Some((_, rest)) = s.split_once(':') {
-        // user@host:owner/repo
-        (rest, false)
+    let (host, path) = if let Some((_, rest)) = s.split_once("://") {
+        rest.split_once('/')?
     } else {
-        (s, true)
+        s.split_once(':').unwrap_or(("", s))
     };
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 || (bare && parts.len() != 2) {
-        return None;
+    // A repo is its whole path, as GitLab nests them. A pasted page goes past it: on GitLab
+    // after /-/, and on GitHub after owner/repo.
+    let mut parts: Vec<&str> = path.split("/-/").next()?.split('/').filter(|p| !p.is_empty()).collect();
+    if host.to_ascii_lowercase().ends_with("github.com") {
+        parts.truncate(2);
     }
-    let owner = parts[0];
-    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+    let last = parts.last_mut()?;
+    *last = last.strip_suffix(".git").unwrap_or(*last);
     let ok = |p: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}").to_ascii_lowercase())
+    (parts.len() >= 2 && parts.iter().all(|p| ok(p))).then(|| parts.join("/").to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -1122,6 +1485,181 @@ mod tests {
         let v: String =
             s.conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, MIGRATIONS.len().to_string());
+    }
+
+    fn waits(keys: &str) -> TaskPatch {
+        TaskPatch { waits_on: Some(keys.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn next_task_skips_a_task_until_what_it_waits_on_is_done() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let blocked = s.create_task_in(p.id, "blocked", TaskPatch { tags: Some("bug".into()), ..Default::default() });
+        let blocked = blocked.unwrap();
+        let blocker = s.create_task(p.id, "blocker", "").unwrap();
+        let other = s.create_task(p.id, "other", "").unwrap();
+        s.move_task(blocker.id, "review", None).unwrap();
+        s.update_task(blocked.id, waits(&format!("#{}, api#{}", blocker.id, other.id)), None).unwrap();
+        assert_eq!(s.get_task(blocked.id).unwrap().waiting_on, [blocker.id, other.id]);
+
+        assert_eq!(s.next_task_matching(None, "tag:bug").unwrap().map(|t| t.id), None);
+        assert_eq!(s.waiting_in_todo(None, "tag:bug").unwrap(), 1);
+        assert_eq!(s.waiting_in_todo(None, "tag:nope").unwrap(), 0);
+        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), Some(other.id));
+        s.move_task(other.id, "done", None).unwrap();
+        assert_eq!(s.get_task(blocked.id).unwrap().waiting_on, [blocker.id]);
+        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), None, "review isn't done");
+
+        s.move_task(blocker.id, "done", None).unwrap();
+        assert!(s.get_task(blocked.id).unwrap().waiting_on.is_empty());
+        s.move_task(blocker.id, "doing", None).unwrap();
+        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), None, "reopening blocks it again");
+        s.move_task(blocker.id, "done", None).unwrap();
+        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), Some(blocked.id));
+    }
+
+    #[test]
+    fn a_loop_or_a_bad_key_changes_nothing() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|t| s.create_task(p.id, t, "").unwrap().id);
+        s.update_task(a, waits(&b.to_string()), None).unwrap();
+        s.update_task(b, waits(&c.to_string()), None).unwrap();
+        for keys in [a.to_string(), format!("{c}"), "999".to_string(), format!("nope#{a}")] {
+            assert!(s.update_task(c, waits(&keys), None).is_err(), "{keys}");
+            assert!(s.get_task(c).unwrap().waiting_on.is_empty(), "{keys}");
+        }
+        assert!(s.update_task(a, waits(&format!("{c}, {a}")), None).is_err());
+        assert_eq!(s.get_task(a).unwrap().waiting_on, [b], "a refused list keeps the old one");
+
+        let new = TaskPatch { waits_on: Some("999".into()), ..Default::default() };
+        assert!(s.create_task_in(p.id, "bad", new).is_err());
+        assert_eq!(s.list_tasks(None, None).unwrap().len(), 3, "a bad key creates no task");
+
+        s.update_task(a, waits(""), None).unwrap();
+        assert!(s.get_task(a).unwrap().waiting_on.is_empty());
+    }
+
+    #[test]
+    fn deleting_what_a_task_waits_on_frees_it() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let blocker = s.create_task(p.id, "blocker", "").unwrap();
+        s.move_task(blocker.id, "doing", None).unwrap();
+        let new = TaskPatch { waits_on: Some(blocker.id.to_string()), ..Default::default() };
+        let task = s.create_task_in(p.id, "task", new).unwrap();
+        assert_eq!(task.waiting_on, [blocker.id]);
+        assert_eq!(s.task_links(blocker.id, true).unwrap()[0].id, task.id);
+        assert_eq!(s.task_links(task.id, false).unwrap()[0].id, blocker.id);
+        s.delete_task(blocker.id).unwrap();
+        assert_eq!(s.next_task(None).unwrap().map(|t| t.id), Some(task.id));
+    }
+
+    #[test]
+    fn editing_the_same_list_changes_nothing() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let blocker = s.create_task(p.id, "blocker", "").unwrap();
+        let task = s.create_task(p.id, "task", "").unwrap();
+        s.update_task(task.id, waits(&blocker.id.to_string()), None).unwrap();
+        let before = s.changes().unwrap();
+        s.update_task(task.id, waits(&format!("#{}", blocker.id)), None).unwrap();
+        assert_eq!(s.changes().unwrap(), before);
+    }
+
+    #[test]
+    fn filters_by_waiting_and_leaves_it_out_of_json_when_empty() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let blocker = s.create_task(p.id, "blocker", "").unwrap();
+        let task = s.create_task(p.id, "task", "").unwrap();
+        s.update_task(task.id, waits(&blocker.id.to_string()), None).unwrap();
+        assert_eq!(titles(&s.search("is:waiting", None).unwrap()), ["task"]);
+        assert_eq!(s.search("is:waiting", None).unwrap()[0].waiting_on, [blocker.id]);
+        assert_eq!(s.list_tasks(None, None).unwrap()[1].waiting_on, [blocker.id]);
+        assert!(s.list_tasks(None, None).unwrap()[0].waiting_on.is_empty());
+        assert_eq!(titles(&s.search("-is:waiting", None).unwrap()), ["blocker"]);
+        let json = serde_json::to_value(s.get_task(blocker.id).unwrap()).unwrap();
+        assert!(json.get("waiting_on").is_none(), "{json}");
+        let json = serde_json::to_value(s.get_task(task.id).unwrap()).unwrap();
+        assert_eq!(json["waiting_on"], serde_json::json!([blocker.id]));
+
+        s.set_property("waiting", false).unwrap();
+        assert_eq!(s.search_for_agent("is:waiting").unwrap().len(), 0, "a hidden property finds nothing");
+    }
+
+    #[test]
+    fn changes_many_tasks_at_once_or_not_at_all() {
+        let (_dir, s) = store();
+        let p = s.create_project("api", "", None).unwrap();
+        let task = |title, tags: &str| {
+            let tags = Some(tags.to_string());
+            s.create_task_in(p.id, title, TaskPatch { tags, ..Default::default() }).unwrap().id
+        };
+        let (a, b, c) = (task("a", "bug, ui"), task("b", "ui"), task("c", "keep"));
+
+        s.update_tasks(&[a, b], Some("doing"), "New, bug", "ui").unwrap();
+        let tags = |id| s.get_task(id).unwrap().tags;
+        assert_eq!(
+            (tags(a), tags(b), tags(c)),
+            (vec!["bug".into(), "new".into()], vec!["new".into(), "bug".into()], vec!["keep".into()])
+        );
+        assert_eq!(titles(&s.list_tasks(None, Some("doing")).unwrap()), ["a", "b"], "they keep their order");
+
+        let before = s.changes().unwrap();
+        assert!(s.update_tasks(&[c, 999], Some("done"), "x", "").is_err());
+        assert!(s.update_tasks(&[c], Some("nope"), "", "").is_err());
+        assert_eq!(
+            (s.get_task(c).unwrap().status.as_str(), tags(c), s.changes().unwrap()),
+            ("todo", vec!["keep".into()], before)
+        );
+
+        let before = s.get_task(a).unwrap();
+        s.update_tasks(&[a], Some("doing"), "bug", "absent").unwrap();
+        assert_eq!(s.get_task(a).unwrap().position, before.position, "nothing to change moves nothing");
+
+        s.delete_tasks(&[a, 999, b]).unwrap();
+        assert_eq!(titles(&s.list_tasks(None, None).unwrap()), ["c"]);
+    }
+
+    #[test]
+    fn projects_keep_the_order_they_are_moved_to() {
+        let (_dir, s) = store();
+        for slug in ["a", "b", "c", "d"] {
+            s.create_project(slug, "", None).unwrap();
+        }
+        let order = || s.list_projects().unwrap().into_iter().map(|p| p.slug).collect::<Vec<_>>().join("");
+        let move_to = |slug, before| s.move_project(slug, before).unwrap();
+        assert_eq!(order(), "abcd", "never moved: by slug");
+
+        move_to("c", Some("a"));
+        assert_eq!(order(), "cabd", "first");
+        let positioned: i64 = s.conn.query_row("SELECT count(position) FROM projects", [], |r| r.get(0)).unwrap();
+        assert_eq!(positioned, 1, "only the moved project needed a position");
+
+        move_to("d", Some("b"));
+        assert_eq!(order(), "cadb", "among projects with no position");
+        move_to("c", None);
+        assert_eq!(order(), "adbc", "last");
+        move_to("b", Some("d"));
+        assert_eq!(order(), "abdc", "between two");
+        move_to("b", Some("b"));
+        assert_eq!(order(), "abdc", "onto itself");
+
+        s.create_project("0new", "", None).unwrap();
+        assert_eq!(order(), "abdc0new", "a new project goes last");
+        move_to("0new", Some("b"));
+        assert_eq!(order(), "a0newbdc");
+
+        for _ in 0..80 {
+            // Out of float room between two neighbours: numbers them again.
+            move_to("c", Some("b"));
+            move_to("d", Some("b"));
+        }
+        assert_eq!(order(), "a0newcdb");
+        assert!(s.move_project("a", Some("nope")).is_err());
+        assert!(s.move_project("nope", None).is_err());
     }
 
     #[test]
@@ -1154,14 +1692,12 @@ mod tests {
                 .unwrap();
         };
         let newer = MIGRATIONS.len() + 1;
-        // A newer Kanzo only added things: this one goes on using the board, untouched.
         set(newer, MIGRATIONS.len());
         s.migrate().unwrap();
         s.create_project("api", "", None).unwrap();
         let v: String =
             s.conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, newer.to_string());
-        // A change this version can't live with: it says how to update.
         set(newer, newer);
         assert!(s.migrate().unwrap_err().to_string().contains("kanzo update"));
     }
@@ -1199,7 +1735,6 @@ mod tests {
         assert_eq!(s.unlink_repo("api", "me/api").unwrap().repos, ["me/api-docs"]);
         assert!(s.project_by_repo("me/api").unwrap().is_none());
         assert!(s.unlink_repo("api", "me/api").is_err());
-        // A deleted project frees its repos.
         s.delete_project("api").unwrap();
         assert_eq!(s.link_repo("web", "me/api-docs").unwrap().repos, ["me/api-docs"]);
     }
@@ -1215,16 +1750,186 @@ mod tests {
             .unwrap()
             .into_task();
         let other = s.create_task(web.id, "Pricing 100%", "").unwrap();
-        s.update_task(other.id, TaskPatch { tags: Some("ui".into()), ..Default::default() }, None).unwrap().into_task();
-        let titles = |q: &str| s.search(q, 10).unwrap().into_iter().map(|t| t.title).collect::<Vec<_>>();
+        s.update_task(other.id, TaskPatch { tags: Some("ui".into()), ..Default::default() }, None).unwrap();
+        let titles = |q: &str| s.search(q, Some(10)).unwrap().into_iter().map(|t| t.title).collect::<Vec<_>>();
         assert_eq!(titles("LOGIN"), ["Fix login", "Login page copy"], "any project, open first, done too");
         assert_eq!(titles("login api"), ["Fix login"], "every word must match, the project too");
         assert_eq!(titles(&format!("web#{}", other.id)), ["Pricing 100%"], "by key");
         assert_eq!(titles("ui"), ["Pricing 100%"], "by tag");
+        s.add_comment(old.id, "you", "Needs the new logo", &[]).unwrap();
+        assert_eq!(titles("logo login"), ["Login page copy"], "by comment, with the task's own words");
         assert_eq!(titles("100%"), ["Pricing 100%"], "% is a plain character");
         assert!(titles("nothing-like-this").is_empty());
-        assert_eq!(s.search("", 10).unwrap().len(), 3, "no words: the latest changes");
-        assert_eq!(s.search("login", 1).unwrap()[0].id, login.id);
+        assert_eq!(s.search("", Some(10)).unwrap().len(), 3, "no words: the latest changes");
+        assert_eq!(s.search("login", Some(1)).unwrap()[0].id, login.id);
+    }
+
+    #[test]
+    fn filter_by_any_property() {
+        let (_dir, s) = store();
+        let api = s.create_project("api", "", None).unwrap();
+        let web = s.create_project("web", "", None).unwrap();
+        let patch = |tags: &str, status: &str| TaskPatch {
+            tags: Some(tags.into()),
+            status: Some(status.into()),
+            description: Some("Users loop on /login".into()),
+            ..Default::default()
+        };
+        let login = s.create_task_in(api.id, "Fix login", patch("Bug, needs review", "doing")).unwrap();
+        let debug = s.create_task_in(api.id, "Debug tools", patch("debugger", "todo")).unwrap();
+        let human = s.create_task(web.id, "Call the Bank", "").unwrap();
+        s.update_task(
+            human.id,
+            TaskPatch { human: Some(true), url: Some("https://x.dev/1".into()), ..Default::default() },
+            None,
+        )
+        .unwrap();
+        s.add_comment(debug.id, "you", "Needs the new logo", &[]).unwrap();
+        s.add_comment(debug.id, "you", "Soon", &[]).unwrap();
+        s.conn.execute("INSERT INTO images (task_id, file) VALUES (?1, 'a.png')", [human.id]).unwrap();
+        s.conn
+            .execute("UPDATE tasks SET created_at = '2026-01-15T10:00:00Z', updated_at = '2026-03-01T10:00:00Z'", [])
+            .unwrap();
+        s.conn.execute("UPDATE tasks SET created_at = '2026-02-01T10:00:00Z' WHERE id = ?1", [login.id]).unwrap();
+
+        let ids = |q: &str| {
+            let mut ids: Vec<i64> = s.search(q, None).unwrap().into_iter().map(|t| t.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let (l, d, h) = (login.id, debug.id, human.id);
+        for (q, want) in [
+            ("tag:bug", vec![l]),
+            ("TAG:BUG", vec![l]),
+            ("tag:debug", vec![]),
+            ("tag:\"needs review\"", vec![l]),
+            ("-tag:bug", vec![d, h]),
+            ("status:doing", vec![l]),
+            ("status:DOING", vec![l]),
+            ("project:api", vec![l, d]),
+            ("-project:api", vec![h]),
+            ("title:login", vec![l]),
+            ("title:loop", vec![]),
+            ("description:loop", vec![l, d]),
+            ("url:x.dev", vec![h]),
+            ("comment:logo", vec![d]),
+            (&format!("id:{l}"), vec![l]),
+            (&format!("id:>{l}"), vec![d, h]),
+            (&format!("id:{l}..{d}"), vec![l, d]),
+            ("comments:2", vec![d]),
+            ("comments:>=1", vec![d]),
+            ("comments:<1", vec![l, h]),
+            ("images:1", vec![h]),
+            ("created:2026-02-01", vec![l]),
+            ("created:<2026-02-01", vec![d, h]),
+            ("created:>=2026-02-01", vec![l]),
+            ("created:2026-01-01..2026-01-31", vec![d, h]),
+            ("updated:2026-03-01", vec![l, d, h]),
+            ("is:human", vec![h]),
+            ("-is:human", vec![l, d]),
+            ("has:url", vec![h]),
+            ("no:url", vec![l, d]),
+            ("-has:url", vec![l, d]),
+            ("-no:url", vec![h]),
+            ("has:tags", vec![l, d]),
+            ("has:description", vec![l, d]),
+            ("has:comments", vec![d]),
+            ("no:images", vec![l, d]),
+            ("tag:bug status:doing", vec![l]),
+            ("tag:bug status:todo", vec![]),
+            ("project:api fix", vec![l]),
+            ("project:api -status:doing", vec![d]),
+            // Being typed: filters nothing yet.
+            ("tag:", vec![l, d, h]),
+            ("-status:", vec![l, d, h]),
+            ("has:", vec![l, d, h]),
+            // Not a complete qualifier: a word.
+            ("created:soon", vec![]),
+            ("comments:many", vec![]),
+            ("is:nothing", vec![]),
+            ("has:nothing", vec![]),
+            ("http://x.dev", vec![]),
+            ("-login", vec![]),
+            // Quotes make a phrase, or text that only looks like a qualifier.
+            ("\"loop on\"", vec![l, d]),
+            ("\"tag:bug\"", vec![]),
+        ] {
+            assert_eq!(ids(q), want, "{q}");
+        }
+        s.update_task(l, TaskPatch { description: Some("status:doing is the text".into()), ..Default::default() }, None)
+            .unwrap();
+        assert_eq!(ids("\"status:doing\""), [l]);
+    }
+
+    #[test]
+    fn filter_values_cannot_change_the_sql() {
+        let (_dir, s) = store();
+        let api = s.create_project("api", "", None).unwrap();
+        s.create_task(api.id, "Keep me", "").unwrap();
+        for q in [
+            "tag:x'OR'1'='1",
+            "created:2026-01-01'OR'1'='1",
+            "created:'OR'1'='1'--",
+            "id:1)OR(1=1",
+            "comments:1;DROP",
+            "created:2026-01-0'",
+            "title:'",
+            "status:'--",
+        ] {
+            assert!(s.search(q, None).unwrap().is_empty(), "{q}");
+        }
+        assert_eq!(s.search("", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn next_task_takes_the_top_match_and_never_a_human_one() {
+        let (_dir, s) = store();
+        let api = s.create_project("api", "", None).unwrap();
+        let tagged = |title: &str, human: bool| {
+            let patch = TaskPatch { tags: Some("billing".into()), human: Some(human), ..Default::default() };
+            s.create_task_in(api.id, title, patch).unwrap();
+        };
+        s.create_task(api.id, "Not in the epic", "").unwrap();
+        tagged("For the user", true);
+        tagged("First in the epic", false);
+        tagged("Second in the epic", false);
+
+        let next = |q: &str| s.next_task_matching(Some(api.id), q).unwrap().map(|t| t.title);
+        assert_eq!(next("is:human"), None);
+        assert_eq!(next("tag:nope"), None);
+        assert_eq!(next("tag:billing").as_deref(), Some("First in the epic"));
+        assert_eq!(next("TAG:billing second").as_deref(), Some("Second in the epic"));
+        assert_eq!(next("tag:billing"), None, "the human one stays");
+        assert_eq!(next("  ").as_deref(), Some("Not in the epic"));
+    }
+
+    #[test]
+    fn agents_cannot_filter_through_hidden_properties() {
+        let (_dir, s) = store();
+        let api = s.create_project("api", "", None).unwrap();
+        let patch = TaskPatch { tags: Some("secret".into()), ..Default::default() };
+        let t = s.create_task_in(api.id, "Plain title", patch).unwrap();
+        s.add_comment(t.id, "you", "whisper", &[]).unwrap();
+        let found = |q: &str| s.search_for_agent(q).unwrap().len();
+        assert_eq!((found("tag:secret"), found("secret"), found("comment:whisper"), found("whisper")), (1, 1, 1, 1));
+
+        s.set_property("tags", false).unwrap();
+        s.set_property("comments", false).unwrap();
+        assert_eq!((found("tag:secret"), found("secret"), found("comment:whisper"), found("whisper")), (0, 0, 0, 0));
+        assert_eq!(found("has:tags"), 0);
+        assert_eq!(s.next_task_matching(None, "tag:secret").unwrap().map(|t| t.id), None);
+        assert_eq!(found("plain"), 1, "what stays visible still matches");
+        assert_eq!(s.search("tag:secret", None).unwrap().len(), 1, "the board still sees them");
+    }
+
+    #[test]
+    fn search_ignores_case_beyond_ascii() {
+        let (_dir, s) = store();
+        let web = s.create_project("web", "", None).unwrap();
+        s.create_task(web.id, "Über café", "").unwrap();
+        for q in ["über", "ÜBER", "Über", "café", "CAFÉ", "web#1"] {
+            assert_eq!(s.search(q, None).unwrap().len(), 1, "{q}");
+        }
     }
 
     #[test]
@@ -1236,7 +1941,6 @@ mod tests {
         let on_task = s.add_image(t.id, &shot).unwrap();
         assert!(s.add_image(t.id, "../../etc/passwd").is_err());
         assert!(s.add_image(t.id + 1, &shot).is_err());
-        // A comment can be only images.
         let c = s.add_comment(t.id, "me", "", &["fedcba9876543210.jpg".into(), shot.clone()]).unwrap();
         assert!(s.add_comment(t.id, "me", "x", &["evil.svg".into()]).is_err());
         let all: Vec<_> = s.list_images(t.id).unwrap().into_iter().map(|i| (i.comment_id, i.file)).collect();
@@ -1246,7 +1950,6 @@ mod tests {
         );
         assert_eq!(s.image_files(ImagesOf::Task(t.id)).unwrap(), [shot.clone(), "fedcba9876543210.jpg".into()]);
         assert_eq!(s.image_files(ImagesOf::Project(p.id)).unwrap().len(), 2);
-        // The same file twice: removing one attachment leaves it in use.
         s.delete_image(on_task.id).unwrap();
         assert!(s.unused_images(vec![shot.clone()]).unwrap().is_empty());
         let files = s.image_files(ImagesOf::Comment(c.id)).unwrap();
@@ -1262,7 +1965,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kanzo.db");
         {
-            // A board at schema version 3, from before projects could have several repos.
             let c = Connection::open(&path).unwrap();
             c.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
             for sql in &MIGRATIONS[..3] {
@@ -1362,7 +2064,6 @@ mod tests {
         };
         assert_eq!((count("projects"), count("tasks"), count("comments")), (1, 1, 1));
         assert!(s.delete_project("api").is_err());
-        // The slug and repo are free again.
         s.create_project("api", "", Some("me/api")).unwrap();
     }
 
@@ -1460,14 +2161,10 @@ mod tests {
         let api = s.create_project("api", "", None).unwrap();
         let web = s.create_project("web", "", None).unwrap();
         s.create_task(web.id, "web first", "").unwrap();
-        // At the top of api's todo, but for a person: agents never get it.
-        let human = s.create_task(api.id, "Call the bank", "").unwrap();
-        assert!(
-            s.update_task(human.id, TaskPatch { human: Some(true), ..Default::default() }, None)
-                .unwrap()
-                .into_task()
-                .human
-        );
+        let changes = s.changes().unwrap();
+        let patch = TaskPatch { human: Some(true), tags: Some("Bug, bug".into()), ..Default::default() };
+        let human = s.create_task_in(api.id, "Call the bank", patch).unwrap();
+        assert!(human.human && human.tags == ["bug"] && s.changes().unwrap() == changes + 1, "all in one write");
         s.create_task(api.id, "api first", "").unwrap();
         s.create_task(api.id, "api second", "").unwrap();
 
@@ -1477,6 +2174,12 @@ mod tests {
         assert_eq!(s.next_task(Some(api.id)).unwrap().unwrap().title, "api second");
         assert!(s.next_task(Some(api.id)).unwrap().is_none());
         assert_eq!(s.get_task(human.id).unwrap().status, "todo");
+        assert!(
+            !s.update_task(human.id, TaskPatch { human: Some(false), ..Default::default() }, None)
+                .unwrap()
+                .into_task()
+                .human
+        );
     }
 
     #[test]
@@ -1487,9 +2190,10 @@ mod tests {
         let s = Store::open(&dir.path().join("kanzo.db"), None).unwrap();
         assert_eq!(s.statuses(), ["backlog", "todo", "doing", "review", "done"]);
         let api = s.create_project("api", "", None).unwrap();
-        let backlog = s.create_task_in(api.id, Some("backlog"), "later", "").unwrap();
+        let status = |s: &str| TaskPatch { status: Some(s.into()), ..Default::default() };
+        let backlog = s.create_task_in(api.id, "later", status("backlog")).unwrap();
         assert_eq!(backlog.status, "backlog");
-        assert!(s.create_task_in(api.id, Some("nope"), "x", "").is_err());
+        assert!(s.create_task_in(api.id, "x", status("nope")).is_err());
         assert_eq!(s.create_task(api.id, "now", "").unwrap().status, "todo");
 
         let t = s.next_task(None).unwrap().unwrap();
@@ -1497,10 +2201,31 @@ mod tests {
         assert!(s.next_task(None).unwrap().is_none());
         assert_eq!(s.get_task(backlog.id).unwrap().status, "backlog");
 
-        // Hiding it would hide its tasks.
         assert!(s.set_backlog(false).is_err());
         s.delete_task(backlog.id).unwrap();
         s.set_backlog(false).unwrap();
+    }
+
+    #[test]
+    fn hidden_properties_keep_their_data() {
+        let (_dir, s) = store();
+        assert!(s.hidden_properties().unwrap().is_empty());
+        let api = s.create_project("api", "", None).unwrap();
+        let t = s.create_task(api.id, "x", "Why").unwrap();
+        let before = s.changes().unwrap();
+
+        s.set_property("description", false).unwrap();
+        s.set_property("tags", false).unwrap();
+        s.set_property("tags", false).unwrap();
+        assert_eq!(s.hidden_properties().unwrap(), ["description", "tags"]);
+        assert!(s.changes().unwrap() > before, "other open boards redraw");
+        assert_eq!(s.get_task(t.id).unwrap().description, "Why");
+
+        s.set_property("description", true).unwrap();
+        assert_eq!(s.hidden_properties().unwrap(), ["tags"]);
+        for always in ["title", "status", "nope"] {
+            assert!(s.set_property(always, false).is_err(), "{always}");
+        }
     }
 
     #[test]
@@ -1514,6 +2239,39 @@ mod tests {
         s.add_comment(t.id, "me", "hi", &[]).unwrap();
         let c3 = s.changes().unwrap();
         assert!(c0 < c1 && c1 < c2 && c2 < c3);
+    }
+
+    #[test]
+    fn a_task_links_to_one_url_on_any_site() {
+        let (_dir, s) = store();
+        let api = s.create_project("api", "", None).unwrap();
+        let t = s.create_task(api.id, "Fix login", "").unwrap();
+        assert_eq!(t.url, "");
+        let set = |url: &str| s.update_task(t.id, TaskPatch { url: Some(url.into()), ..Default::default() }, None).map(Updated::into_task);
+        for url in [
+            "https://github.com/Me/Api/pull/12",
+            "https://gitlab.example.com/a/b/-/merge_requests/3?x=1#y",
+            "http://intranet",
+        ] {
+            assert_eq!(set(&format!("  {url} ")).unwrap().url, url);
+        }
+        for bad in [
+            "#12",
+            "owner/repo#12",
+            "github.com/a/b",
+            "javascript:alert(1)",
+            "javascript://x",
+            "https://",
+            "https://a b",
+        ] {
+            assert!(set(bad).unwrap_err().to_string().contains("should start with"), "{bad}");
+        }
+        assert_eq!(s.get_task(t.id).unwrap().url, "http://intranet", "a bad URL changes nothing");
+        assert_eq!(
+            s.update_task(t.id, TaskPatch { title: Some("Fix".into()), ..Default::default() }, None).unwrap().into_task().url,
+            "http://intranet"
+        );
+        assert_eq!(set("").unwrap().url, "");
     }
 
     #[test]
@@ -1537,11 +2295,66 @@ mod tests {
             "https://github.com/owner/repo/",
             "https://github.com/owner/repo/tree/main",
             "https://github.com/owner/repo/pull/3",
+            "https://gitea.example.com/owner/repo.git",
+            "git@gitea.example.com:owner/repo.git",
+            "ssh://git@gitea.example.com:2222/owner/repo.git",
         ] {
             assert_eq!(repo_from_url(url).as_deref(), Some("owner/repo"), "{url}");
         }
+        for url in [
+            "acme/backend/api",
+            "https://gitlab.com/acme/backend/api",
+            "https://gitlab.com/acme/backend/api.git",
+            "git@gitlab.com:acme/backend/api.git",
+            "ssh://git@gitlab.com/acme/backend/api.git",
+            "https://gitlab.com/acme/backend/api/-/merge_requests/3",
+        ] {
+            assert_eq!(repo_from_url(url).as_deref(), Some("acme/backend/api"), "{url}");
+        }
         assert_eq!(repo_from_url("repo"), None);
-        assert_eq!(repo_from_url("a/b/c"), None);
         assert_eq!(repo_from_url("own er/repo"), None);
+    }
+
+    #[test]
+    fn repos_nested_in_one_group_are_different_repos() {
+        let (_dir, s) = store();
+        let api = s.create_project("api", "", Some("https://gitlab.com/acme/backend/api.git")).unwrap();
+        let web = s.create_project("web", "", Some("git@gitlab.com:acme/backend/web.git")).unwrap();
+        assert_eq!(api.repos, ["acme/backend/api"]);
+        assert_eq!(s.project_by_repo("acme/backend/web").unwrap().unwrap().id, web.id);
+        assert!(s.create_project("api2", "", Some("acme/backend/api")).is_err(), "still one project per repo");
+    }
+
+    #[test]
+    fn moves_several_tasks_in_one_write() {
+        let (_tmp, s) = store();
+        let p = s.create_project("api", "", None).unwrap().id;
+        let task = |title: &str| s.create_task(p, title, "").unwrap().id;
+        let (a, b, c, d, x, y) = (task("a"), task("b"), task("c"), task("d"), task("x"), task("y"));
+        s.move_tasks(&[x, y], "doing", None).unwrap();
+        let order =
+            |status: &str| -> Vec<i64> { s.list_tasks(None, Some(status)).unwrap().iter().map(|t| t.id).collect() };
+
+        s.move_tasks(&[c, a], "doing", Some(y)).unwrap();
+        assert_eq!(order("doing"), [x, c, a, y]);
+        assert_eq!(order("todo"), [b, d]);
+
+        // To the end, within a column, and past an anchor that's moving too.
+        s.move_tasks(&[x, c], "doing", None).unwrap();
+        assert_eq!(order("doing"), [a, y, x, c]);
+        s.move_tasks(&[a, y], "doing", Some(a)).unwrap();
+        assert_eq!(order("doing"), [x, c, a, y]);
+
+        // More moves than there is float room between two neighbours.
+        let many: Vec<i64> = (0..80).map(|i| task(&format!("m{i}"))).collect();
+        s.move_tasks(&many, "doing", Some(y)).unwrap();
+        let doing = order("doing");
+        assert_eq!(&doing[3..83], &many[..]);
+        assert_eq!(doing.last(), Some(&y));
+
+        // All or nothing.
+        assert!(s.move_tasks(&[b, 99999], "doing", None).is_err());
+        assert!(order("todo").contains(&b));
+        assert!(s.move_tasks(&[b], "nope", None).is_err());
     }
 }

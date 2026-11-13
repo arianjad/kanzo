@@ -1,17 +1,16 @@
-//! The data folder: where it is, what it holds, and the settings in `config.toml`.
-
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::store::{self, ImagesOf, Store};
 
-const DEFAULT_PORT: u16 = 4242;
+pub const DEFAULT_PORT: u16 = 4242;
 
 const CONFIG_TEMPLATE: &str = r#"# Kanzo settings.
 
@@ -31,6 +30,10 @@ listen = "127.0.0.1"
 # Also serve MCP over HTTP at http://localhost:<port>/mcp, for agents
 # that cannot start `kanzo mcp` themselves.
 mcp_http = true
+
+# The editor that file:/// links in tasks open in, as a full path. Without it,
+# macOS uses your default text editor, and other systems can't open them.
+# editor = "/usr/local/bin/cursor"
 "#;
 
 const GITIGNORE: &str = "\
@@ -46,7 +49,6 @@ kanzo.lock
 .DS_Store
 ";
 
-/// How long an operation waits for `kanzo sync` before giving up with "busy".
 const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 pub const NO_LOCKS: &str = "This folder doesn't support file locks: don't sync while agents are working.";
@@ -56,12 +58,12 @@ pub const NO_LOCKS: &str = "This folder doesn't support file locks: don't sync w
 pub struct Config {
     pub port: u16,
     pub listen: IpAddr,
-    /// Before 0.2 this set the columns; they're fixed now, with an optional backlog
-    /// switched on from the board. Still read, so older files keep working.
+    /// Before 0.2 this set the columns. Still read, so older files keep working.
     #[serde(rename = "statuses")]
     _statuses: Option<toml::Value>,
     pub mcp_http: bool,
     pub hosts: Vec<String>,
+    pub editor: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -72,11 +74,11 @@ impl Default for Config {
             _statuses: None,
             mcp_http: true,
             hosts: Vec::new(),
+            editor: None,
         }
     }
 }
 
-/// An opened data folder.
 #[derive(Debug, Clone)]
 pub struct Home {
     pub dir: PathBuf,
@@ -84,7 +86,6 @@ pub struct Home {
 }
 
 impl Home {
-    /// `--home`, then `KANZO_HOME`, then `~/kanzo`.
     pub fn resolve(flag: Option<PathBuf>) -> Result<PathBuf> {
         if let Some(dir) = flag {
             return Ok(dir);
@@ -96,18 +97,25 @@ impl Home {
         Ok(home.join("kanzo"))
     }
 
-    /// Opens the data folder, creating it and its files on first use.
     pub fn open(dir: PathBuf) -> Result<Self> {
         fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let dir = dir.canonicalize().unwrap_or(dir);
-        write_if_missing(&dir.join("config.toml"), CONFIG_TEMPLATE)?;
         write_if_missing(&dir.join(".gitignore"), GITIGNORE)?;
 
-        let path = dir.join("config.toml");
+        let mut home = Self { dir, config: Config::default() };
+        // During a pull, config.toml can be missing or another machine's, until kanzo sync puts it back.
+        let lock = home.lock_shared()?;
+        let path = home.dir.join("config.toml");
+        // Holding the lock, this can only be left by a sync that died during a pull.
+        let aside = home.config_aside();
+        if aside.exists() {
+            fs::rename(&aside, &path).with_context(|| format!("cannot restore {}", path.display()))?;
+        }
+        write_if_missing(&path, CONFIG_TEMPLATE)?;
         let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let config: Config = toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))?;
+        home.config = toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))?;
+        drop(lock);
 
-        let home = Self { dir, config };
         home.store()?.migrate()?;
         Ok(home)
     }
@@ -126,6 +134,11 @@ impl Home {
         self.dir.join("kanzo.db")
     }
 
+    /// Where `kanzo sync` keeps this machine's config.toml during a pull; git ignores `*.bak`.
+    pub fn config_aside(&self) -> PathBuf {
+        self.dir.join("config.toml.bak")
+    }
+
     /// Changes when the database file itself is replaced, as `kanzo sync` does
     /// when it pulls, so the board reloads even if the pulled change counter
     /// happens to equal the old one.
@@ -135,34 +148,37 @@ impl Home {
             use std::os::unix::fs::MetadataExt;
             fs::metadata(self.db_path()).map(|m| m.ino()).unwrap_or(0)
         }
-        // ponytail: the file index needs unstable std or windows-sys; the last-write time
-        // also moves on every write, which the change counter already does.
-        #[cfg(windows)]
+        // No inode on Windows; a replaced file has a new modified time. Not the creation
+        // time: NTFS keeps it for a file replaced under the same name.
+        #[cfg(not(unix))]
         {
-            use std::os::windows::fs::MetadataExt;
-            fs::metadata(self.db_path()).map(|m| m.last_write_time()).unwrap_or(0)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            0
+            let modified = fs::metadata(self.db_path()).and_then(|m| m.modified()).ok();
+            let since_epoch = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            since_epoch.map_or(0, |d| d.as_nanos() as u64)
         }
     }
 
-    /// Opens a fresh connection. Callers keep it for one operation only, so a
-    /// database replaced by `kanzo sync` is picked up on the next one. It holds
-    /// a shared lock on `kanzo.lock`, so sync can wait for it to finish; while
-    /// sync holds the lock, this waits up to `LOCK_WAIT` and then reports busy.
+    /// Callers keep it for one operation only, so a database replaced by `kanzo sync`
+    /// is picked up on the next one. The shared lock lets sync wait for it to finish.
     pub fn store(&self) -> store::Result<Store> {
         self.store_waiting(LOCK_WAIT)
     }
 
     /// `store`, waiting at most `wait` for sync.
     pub fn store_waiting(&self, wait: Duration) -> store::Result<Store> {
+        Store::open(&self.db_path(), self.lock_shared_waiting(wait)?)
+    }
+
+    fn lock_shared(&self) -> store::Result<Option<File>> {
+        self.lock_shared_waiting(LOCK_WAIT)
+    }
+
+    fn lock_shared_waiting(&self, wait: Duration) -> store::Result<Option<File>> {
         let lock = self.lock_file().map_err(|e| store::Error::Invalid(format!("{e:#}")))?;
         let deadline = Instant::now() + wait;
-        let lock = loop {
+        loop {
             match lock.try_lock_shared() {
-                Ok(()) => break Some(lock),
+                Ok(()) => return Ok(Some(lock)),
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(25))
                 }
@@ -172,18 +188,34 @@ impl Home {
                 Err(TryLockError::Error(e)) if unsupported(&e) => {
                     static WARN: std::sync::Once = std::sync::Once::new();
                     WARN.call_once(|| eprintln!("kanzo: {NO_LOCKS}"));
-                    break None;
+                    return Ok(None);
                 }
                 Err(TryLockError::Error(e)) => {
                     return Err(store::Error::Invalid(format!("cannot lock kanzo.lock: {e}")));
                 }
             }
-        };
-        Store::open(&self.db_path(), lock)
+        }
     }
 
-    /// Runs `delete`, then deletes the image files of `of` that nothing uses any more:
-    /// the same image can be attached in several places, and is stored once.
+    pub fn open_file(&self, file: &Path) -> Result<(), String> {
+        let mut cmd = editor_command(self.config.editor.as_deref(), file)?;
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot run {program}: {e}; set `editor` in config.toml to its full path"))?;
+        // An editor's command can run for as long as the editor does: this isn't work for a database thread.
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+
+    pub fn images(&self) -> PathBuf {
+        self.dir.join("images")
+    }
+
+    /// The same image can be attached in several places, and is stored once.
     pub fn deleting_images<T>(
         &self,
         store: &Store,
@@ -193,13 +225,11 @@ impl Home {
         let files = store.image_files(of)?;
         let deleted = delete()?;
         for file in store.unused_images(files)? {
-            let _ = fs::remove_file(self.dir.join("images").join(file));
+            let _ = fs::remove_file(self.images().join(file));
         }
         Ok(deleted)
     }
 
-    /// Blocks until no connection is open, and keeps new ones out until the file is dropped.
-    /// `None` when the filesystem has no locks.
     pub fn lock_exclusive(&self) -> Result<Option<File>> {
         let lock = self.lock_file()?;
         match lock.lock() {
@@ -220,6 +250,26 @@ impl Home {
     }
 }
 
+/// Anyone who can comment can write a file link, so opening one must never run anything. Only an
+/// editor, then, not a generic opener: `open` with no flags runs a `.command` file, `xdg-open` a
+/// `.desktop` file, and Windows `start` a program.
+fn editor_command(editor: Option<&Path>, file: &Path) -> Result<Command, String> {
+    if !file.is_absolute() || !file.is_file() {
+        return Err(format!("{} is not a file on this computer", file.display()));
+    }
+    let mut cmd = match editor {
+        Some(editor) => Command::new(editor),
+        None if cfg!(target_os = "macos") => {
+            let mut open = Command::new("open");
+            open.arg("-t");
+            open
+        }
+        None => return Err("set `editor` in config.toml to open files, as the full path of your editor".into()),
+    };
+    cmd.arg(file);
+    Ok(cmd)
+}
+
 /// Some filesystems (exFAT, network shares) have no file locks: Kanzo goes on without.
 fn unsupported(e: &io::Error) -> bool {
     #[cfg(unix)]
@@ -234,6 +284,35 @@ fn write_if_missing(path: &Path, contents: &str) -> Result<()> {
         fs::write(path, contents).with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(())
+}
+
+pub fn output(cmd: &mut Command) -> Result<String> {
+    let line: Vec<_> = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy()).collect();
+    let line = line.join(" ");
+    let out = cmd
+        .output()
+        .with_context(|| format!("cannot run {}; is it installed?", line.split(' ').next().unwrap_or_default()))?;
+    if !out.status.success() {
+        bail!("{line} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn hostname() -> String {
+    let name = |cmd: &mut Command| output(cmd).ok().filter(|n| !n.is_empty());
+    name(Command::new("scutil").args(["--get", "ComputerName"]))
+        .or_else(|| name(&mut Command::new("hostname")))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // A half-written file never takes the real name.
+    let partial = path.with_extension("part");
+    fs::write(&partial, bytes)?;
+    fs::rename(&partial, path)
 }
 
 #[cfg(test)]
@@ -268,7 +347,6 @@ mod tests {
         let lock = home.lock_exclusive().unwrap();
         assert!(matches!(home.store(), Err(store::Error::Busy(_))));
 
-        // An operation started during a replacement waits, then goes on once it's done.
         let waiting = std::thread::spawn({
             let home = home.clone();
             move || home.store().map(|s| s.statuses().len())
@@ -277,6 +355,62 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(lock);
         assert_eq!(waiting.join().unwrap().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_file_link_opens_in_an_editor_and_only_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("run.command");
+        fs::write(&file, "").unwrap();
+        let args = |cmd: &Command| cmd.get_args().map(|a| a.to_owned()).collect::<Vec<_>>();
+
+        let cmd = editor_command(Some(Path::new("/bin/cursor")), &file).unwrap();
+        assert_eq!(cmd.get_program(), "/bin/cursor");
+        assert_eq!(args(&cmd), [file.as_os_str()]);
+        if cfg!(target_os = "macos") {
+            let cmd = editor_command(None, &file).unwrap();
+            assert_eq!(cmd.get_program(), "open");
+            assert_eq!(args(&cmd), [std::ffi::OsStr::new("-t"), file.as_os_str()]);
+        } else {
+            assert!(editor_command(None, &file).is_err_and(|e| e.contains("editor")));
+        }
+
+        let editor = Some(Path::new("/bin/cursor"));
+        for bad in [Path::new("run.command"), tmp.path(), &tmp.path().join("missing")] {
+            assert!(editor_command(editor, bad).is_err(), "{}", bad.display());
+        }
+    }
+
+    #[test]
+    fn open_waits_for_a_pull_to_put_config_toml_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        let config = home.dir.join("config.toml");
+        let lock = home.lock_exclusive().unwrap();
+        fs::write(&config, "listen = \"0.0.0.0\"\n").unwrap();
+
+        let opening = std::thread::spawn({
+            let dir = home.dir.clone();
+            move || Home::open(dir)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!opening.is_finished());
+        fs::write(&config, "listen = \"127.0.0.1\"\n").unwrap();
+        drop(lock);
+        assert!(opening.join().unwrap().unwrap().config.listen.is_loopback());
+    }
+
+    #[test]
+    fn open_restores_a_config_toml_left_aside_by_a_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("config.toml.bak"), "listen = \"0.0.0.0\"\n").unwrap();
+        // What git had pulled when the sync died.
+        fs::write(tmp.path().join("config.toml"), "port = 4300\n").unwrap();
+
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        assert!(!home.config.listen.is_loopback());
+        assert_eq!(home.config.port, DEFAULT_PORT);
+        assert!(!home.config_aside().exists());
     }
 
     #[test]

@@ -1,4 +1,3 @@
-// The Kanzo board. Plain JavaScript, no build step; served at /app.js.
 "use strict";
 
 // The board runs on browsers back to Safari 13.1, Chrome 80 and Firefox 78. These
@@ -19,28 +18,74 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const STATUS_COLORS = ["#8a8a83", "#3b82f6", "#e8a317", "#2f9e44", "#ae3ec9", "#e8590c"];
 
 const state = {
-  project: "all",        // slug or "all"
-  board: null,           // last /api/board reply
-  changes: null,         // change counter seen last
-  task: null,            // open task id
-  dragging: null,        // id of the card being dragged
-  dropped: false,        // the current drag ended in a drop
-  layout: "",            // key of the rendered column layout
-  allDone: false,        // show every card in the done column
-  menu: null,            // slug of the project whose "⋯" menu is open, or "settings"
+  project: "all",
+  board: null,
+  changes: null,
+  task: null,
+  dragging: null,
+  dropped: false,
+  layout: "",
+  allDone: false,
+  menu: null,
+  net: null,
+  guests: null,
+  selected: new Set(),
+  sweeping: false,
 };
 
-// ---------- helpers ----------
-
 async function api(method, path, body) {
+  const image = body instanceof Blob;
   const res = await fetch("/api" + path, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
+    headers: body ? { "Content-Type": image ? body.type : "application/json" } : {},
+    body: image || !body ? body : JSON.stringify(body),
   });
+  noticeVersion(res.headers.get("x-kanzo-version"));
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { data });
   return data;
+}
+
+// An update restarts the board under the page, which then reloads to match it. Not while
+// someone types, though: the next reply tries again.
+let pageVersion = null;
+
+function noticeVersion(version) {
+  if (!version) return;
+  pageVersion ??= version;
+  if (version !== pageVersion && !document.activeElement?.matches("input, textarea, select")) location.reload();
+}
+
+function plural(n, word) {
+  // In zh-CN the noun's translation carries its measure word: 个任务, 条评论, 台电脑.
+  const w = DICT?.[word] ?? `${word}${n === 1 ? "" : "s"}`;
+  return `${n} ${w}`;
+}
+
+// Storage can be off, as in private windows.
+function localStorageGet(k) {
+  try { return localStorage.getItem(k); } catch { return null; }
+}
+
+function localStorageSet(k, v) {
+  try { localStorage.setItem(k, v); } catch {}
+}
+
+// The board's language: a saved choice wins, else the browser's. English is the
+// source strings, so it runs with no dictionary at all.
+const LANG = (() => {
+  const saved = localStorageGet("kanzo.lang");
+  if (saved === "zh-cn" || saved === "en") return saved;
+  return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh-cn" : "en";
+})();
+
+let DICT = null;
+
+// Looks a string up in the dictionary; {0}, {1}… fill in the pieces that move
+// around in another language. Without a dictionary every string is itself.
+function tr(s, ...args) {
+  const out = LANG === "en" || !DICT ? s : (DICT[s] ?? s);
+  return out.replace(/\{(\d+)\}/g, (_, i) => args[i] ?? "");
 }
 
 function el(tag, attrs = {}, ...children) {
@@ -55,7 +100,7 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
-// Line icons (from Lucide, ISC licence), drawn in the text colour.
+// From Lucide, ISC licence.
 const ICONS = {
   newProject: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
   board: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7M12 7v4M16 7v9"/>',
@@ -64,9 +109,12 @@ const ICONS = {
   close: '<path d="M18 6 6 18M6 6l12 12"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
+  list: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/>',
   human: '<circle cx="12" cy="8" r="4"/><path d="M5 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1"/>',
+  url: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   github: '<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.1-1.3-.3-2.5-1-3.5.3-1.2.3-2.4 0-3.5 0 0-1 0-3 1.5a12 12 0 0 0-8 0C6 2 5 2 5 2c-.3 1.2-.3 2.4 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.4.5-.7 1-.8 1.7-.2.6-.3 1.2-.2 1.8v4"/><path d="M9 18c-4.5 2-5-2-7-2"/>',
   sync: '<path d="M12 13v8"/><path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="m8 17 4-4 4 4"/>',
   collapse: '<path d="m13 17 5-5-5-5M6 17l5-5-5-5"/>',
@@ -76,6 +124,11 @@ const ICONS = {
   settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
   send: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>',
+  sidebar: '<rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9 4v16"/>',
+  waits: '<path d="M6 3h12M6 21h12M7 3v4l5 5 5-5V3M7 21v-4l5-5 5 5v4"/>',
+  news: '<path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6-4.5-4.2 6.1-.7z"/>',
+  comment: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
 };
 
 function icon(name, color) {
@@ -87,8 +140,8 @@ function icon(name, color) {
 document.querySelectorAll("[data-icon]").forEach((n) => n.replaceWith(icon(n.dataset.icon)));
 
 let toastTimer;
-// Copies a task's key, like api#12, to paste to an agent. The clipboard API needs a
-// secure page; a board opened from another device over plain HTTP falls back.
+// The clipboard API needs a secure page; a board opened from another device over plain
+// HTTP falls back.
 async function copyKey(text) {
   try {
     await navigator.clipboard.writeText(text);
@@ -100,7 +153,7 @@ async function copyKey(text) {
     document.execCommand("copy");
     area.remove();
   }
-  toast(`Copied ${text}`);
+  toast(tr("Copied {0}", text));
 }
 
 function toast(message, ms = 3500) {
@@ -111,13 +164,12 @@ function toast(message, ms = 3500) {
   toastTimer = setTimeout(() => t.remove(), ms);
 }
 
-// The colours a project can be given; the names match PROJECT_COLORS in store.rs.
+// The names match PROJECT_COLORS in store.rs.
 const PROJECT_COLORS = {
   gray: "#8e8e93", red: "#ef4444", orange: "#f97316", yellow: "#eab308", green: "#22c55e",
   teal: "#14b8a6", blue: "#3b82f6", purple: "#a855f7", pink: "#ec4899",
 };
 
-// The colour picked for a project, or until then one chosen from its slug.
 function projectColorName(slug) {
   const picked = state.board?.projects.find((p) => p.slug === slug)?.color;
   if (PROJECT_COLORS[picked]) return picked;
@@ -131,8 +183,6 @@ function projectColor(slug) {
   return PROJECT_COLORS[projectColorName(slug)];
 }
 
-// How many columns a status is past todo: -1 for backlog, and 0 for a status the board
-// doesn't know.
 function statusStep(status) {
   const { statuses } = state.board;
   const i = statuses.indexOf(status);
@@ -144,9 +194,6 @@ function statusColor(status) {
   return STATUS_COLORS[Math.max(i, 0) % STATUS_COLORS.length];
 }
 
-// A column's status as a small progress circle, as in Linear: dashed for backlog, empty
-// for todo, filling up across the board, a check for done. A shape, so it can't be taken
-// for a project's colour dot.
 function statusIcon(status) {
   const step = statusStep(status), steps = statusStep("done");
   const f = Math.max(step, 0) / steps;
@@ -174,18 +221,16 @@ function parseTime(ts) {
 
 function ago(ts) {
   const s = (Date.now() - parseTime(ts)) / 1000;
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  if (s < 86400 * 7) return `${Math.floor(s / 86400)}d ago`;
+  if (s < 60) return tr("just now");
+  if (s < 3600) return tr("{0}m ago", Math.floor(s / 60));
+  if (s < 86400) return tr("{0}h ago", Math.floor(s / 3600));
+  if (s < 86400 * 7) return tr("{0}d ago", Math.floor(s / 86400));
   return parseTime(ts).toLocaleDateString();
 }
 
 function timeEl(ts) {
   return el("time", { datetime: ts, title: parseTime(ts).toLocaleString() }, ago(ts));
 }
-
-// ---------- Markdown (small, escapes everything first) ----------
 
 function escapeHtml(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -201,7 +246,7 @@ function inline(s) {
   s = s
     .replace(/\u0000/g, "")
     .replace(/`([^`]+)`/g, (_, code) => keep(`<code>${code}</code>`))
-    .replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)\u0000]+)\)/g, (_, text, url) => link(url, emphasis(text)))
+    .replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:|file:\/\/\/)[^\s)\u0000]+)\)/g, (_, text, url) => link(url, emphasis(text)))
     .replace(/(^|[\s(])(https?:\/\/[^\s)\u0000]+)/g, (_, before, url) => before + link(url, url));
   const restore = (html) => html.replace(/\u0000(\d+)\u0000/g, (_, i) => restore(saved[i]));
   return restore(emphasis(s));
@@ -215,11 +260,19 @@ function emphasis(s) {
     .replace(/~~(.+?)~~/g, "<del>$1</del>");
 }
 
+// The cells of a table row, with its outer pipes dropped. An escaped \| stays in its cell.
+function tableCells(line) {
+  const row = line.trim().replace(/\\\|/g, "\u0001").replace(/^\|/, "").replace(/\|$/, "");
+  return row.split("|").map((c) => c.trim().replace(/\u0001/g, "|"));
+}
+
+const TABLE_DELIMITER = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+
 function markdown(src) {
   const lines = escapeHtml(src.replace(/\r\n?/g, "\n")).split("\n");
   const out = [];
   let para = [];
-  let list = null; // { type: "ul" | "ol", items: [] }
+  let list = null;
   const flushPara = () => { if (para.length) out.push(`<p>${inline(para.join("<br>"))}</p>`); para = []; };
   const flushList = () => {
     if (!list) return;
@@ -238,6 +291,19 @@ function markdown(src) {
       flushPara(); flushList();
       const n = Math.min(m[1].length, 4);
       out.push(`<h${n}>${inline(m[2])}</h${n}>`);
+    } else if (line.includes("|") && TABLE_DELIMITER.test(lines[i + 1] || "")
+               && tableCells(line).length === tableCells(lines[i + 1]).length) {
+      // A table may follow a line of text directly, as on GitHub. Its body runs to the
+      // first line with no pipe; short rows get empty cells and long ones are cut.
+      flushPara(); flushList();
+      const align = tableCells(lines[++i]).map((d) =>
+        d.startsWith(":") ? (d.endsWith(":") ? "center" : "left") : d.endsWith(":") ? "right" : "");
+      const row = (tag, cells) => "<tr>" + align.map((a, j) =>
+        `<${tag}${a ? ` style="text-align:${a}"` : ""}>${inline(cells[j] || "")}</${tag}>`).join("") + "</tr>";
+      const body = [];
+      while (i + 1 < lines.length && lines[i + 1].includes("|")) body.push(row("td", tableCells(lines[++i])));
+      out.push(`<div class="table"><table><thead>${row("th", tableCells(line))}</thead>`
+        + (body.length ? `<tbody>${body.join("")}</tbody>` : "") + "</table></div>");
     } else if ((m = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
       flushPara();
       const type = m[1] ? "ol" : "ul";
@@ -268,8 +334,6 @@ function markdown(src) {
   return out.join("");
 }
 
-// ---------- board ----------
-
 // Loads can overlap (a poll, a drop, an edit); only the newest one may render,
 // so a slow older reply never undoes what is on screen.
 let boardRequest = 0;
@@ -277,12 +341,13 @@ let boardRequest = 0;
 async function loadBoard() {
   const request = ++boardRequest;
   try {
-    // The server leaves out older done tasks unless asked: the board does not show
-    // them, and the done column only grows. Search needs them all.
     const done = state.allDone ? "&done=all" : "";
-    const board = await api("GET", "/board?project=" + encodeURIComponent(state.project) + done);
+    const q = filterQuery();
+    const board = await api("GET", "/board?project=" + encodeURIComponent(state.project) + done
+                            + (q ? "&q=" + encodeURIComponent(q) : ""));
     if (request !== boardRequest) return;
     state.board = board;
+    document.documentElement.dataset.hide = (board.hidden_properties || []).join(" ");
     state.changes = board.changes;
     $("#offline").hidden = true;
     render();
@@ -296,7 +361,6 @@ async function loadBoard() {
   }
 }
 
-// The address is #project or #project/task-id, so a task can be linked to.
 function updateHash() {
   const hash = "#" + state.project + (state.task ? "/" + state.task : "");
   if (location.hash !== hash) history.replaceState(null, "", hash);
@@ -311,7 +375,7 @@ function readHash() {
 
 function setProject(slug) {
   state.project = slug;
-  try { localStorage.setItem("kanzo.project", slug); } catch {}
+  localStorageSet("kanzo.project", slug);
   updateHash();
   state.layout = "";
   loadBoard();
@@ -326,49 +390,44 @@ function render() {
 function renderNav() {
   // Redrawing would take the field away from someone renaming a project.
   if (renaming && document.contains(renaming.input)) return;
+  // Nor while dragging a project: it would cancel the drag.
+  if (movingProject) return;
   const { projects } = state.board;
   const open = projects.reduce((n, p) => n + p.open, 0);
   const link = (slug, name, count, glyph) =>
-    el("a", { href: "#" + slug, class: state.project === slug ? "active" : null,
+    el("a", { href: "#" + slug, title: name, draggable: "false", class: state.project === slug ? "active" : null,
               onclick: (e) => { e.preventDefault(); setProject(slug); } },
       glyph,
       el("span", { class: "name" }, name),
       el("span", { class: "count" }, String(count)));
   const item = (p) => renaming && renaming.slug === p.slug
     ? el("div", { class: "item renaming" }, icon("folder", projectColor(p.slug)), renaming.input)
-    : el("div", { class: "item" + (state.menu === p.slug ? " menu-open" : "") },
+    : el("div", { class: "item" + (state.menu === p.slug ? " menu-open" : ""), draggable: "true", "data-slug": p.slug },
     link(p.slug, p.name, p.open, icon("folder", projectColor(p.slug))),
-    el("button", { class: "more", title: "More", "aria-label": `More for ${p.name}`, "aria-haspopup": "menu",
+    el("button", { class: "more", title: tr("More"), "aria-label": tr("More for {0}", p.name), "aria-haspopup": "menu",
                    onclick: (e) => toggleProjectMenu(p, e.currentTarget) }, icon("more")));
   $("#nav").replaceChildren(
-    link("all", "All projects", open, icon("board")),
-    ...(projects.length ? [el("div", { class: "label" }, "Projects")] : []),
+    link("all", tr("All projects"), open, icon("board")),
+    ...(projects.length ? [el("div", { class: "label" }, tr("Projects"))] : []),
     ...projects.map(item),
   );
 }
 
-// ---------- project menu ----------
-
-// The "⋯" menu of a sidebar project. `state.menu` holds its slug, so the row keeps
-// its highlight while the sidebar is redrawn by polling.
+// `state.menu` holds the slug, so the row keeps its highlight while polling redraws the sidebar.
 function toggleProjectMenu(p, button) {
-  const wasOpen = state.menu === p.slug;
-  closeMenu();
-  if (wasOpen) return;
-  state.menu = p.slug;
+  if (!toggleMenu(p.slug)) return;
   button.closest(".item").classList.add("menu-open");
-  const swatches = el("div", { class: "swatches", role: "group", "aria-label": "Color" });
+  const swatches = el("div", { class: "swatches", role: "group", "aria-label": tr("Color") });
   const drawSwatches = () => swatches.replaceChildren(...Object.entries(PROJECT_COLORS).map(([name, hex]) => {
     const current = projectColorName(p.slug) === name;
-    return el("button", { class: "swatch", style: `background:${hex}`, title: name, "aria-label": name,
+    return el("button", { class: "swatch", style: `background:${hex}`, title: tr(name), "aria-label": tr(name),
                           "aria-pressed": String(current), onclick: () => pickColor(p.slug, name).then(drawSwatches) },
       current ? icon("check") : null);
   }));
   drawSwatches();
-  // Linked repos, each with an unlink button, and a field to link another.
   const repos = el("div", { class: "repos" });
   const drawRepos = (list, focus) => {
-    const input = el("input", { class: "field", placeholder: "Link a repo: owner/repo", "aria-label": "Link a GitHub repo",
+    const input = el("input", { class: "field", placeholder: tr("Link a repo: owner/repo"), "aria-label": tr("Link a GitHub repo"),
                                 autocomplete: "off", spellcheck: "false" });
     input.addEventListener("keydown", async (e) => {
       if (e.key !== "Enter" || !input.value.trim()) return;
@@ -376,17 +435,17 @@ function toggleProjectMenu(p, button) {
       if (q) drawRepos(q.repos, true);
     });
     repos.replaceChildren(...list.map((r) => el("div", { class: "repo" }, el("span", { class: "name" }, r),
-      el("button", { class: "unlink", title: `Unlink ${r}`, "aria-label": `Unlink ${r}`,
+      el("button", { class: "unlink", title: tr("Unlink {0}", r), "aria-label": tr("Unlink {0}", r),
                      onclick: async () => { const q = await changeRepo(p.slug, "DELETE", r); if (q) drawRepos(q.repos); } },
         icon("close")))), input);
     if (focus) input.focus();
   };
   drawRepos(p.repos);
-  const rename = el("button", { onclick: () => startRename(p) }, icon("rename"), "Rename");
+  const rename = el("button", { onclick: () => startRename(p) }, icon("rename"), tr("Rename"));
   const remove = el("button", { class: "danger", onclick: () => { closeMenu(); deleteProject(p); } },
-    icon("trash"), "Delete project");
+    icon("trash"), tr("Delete project"));
   const menu = el("div", { class: "menu", role: "menu", tabindex: "-1" },
-    el("div", { class: "label" }, "Color"), swatches, el("div", { class: "label" }, "Repos"), repos,
+    el("div", { class: "label" }, tr("Color")), swatches, el("div", { class: "label" }, tr("Repos")), repos,
     el("div", { class: "sep" }), rename, remove);
   document.body.append(menu);
   const r = button.getBoundingClientRect();
@@ -397,13 +456,41 @@ function toggleProjectMenu(p, button) {
   menu.focus();
 }
 
-// Renaming a project, as in ChatGPT: its sidebar row becomes a field. Enter or leaving it
-// saves, Esc cancels. The slug, and so the task keys, stay.
-let renaming = null; // { slug, input }
+let renaming = null;
+let movingProject = null;
+const projectLine = el("div", { class: "drop-line" });
+const projectAfter = (y) => [...$("#nav").querySelectorAll("[data-slug]")]
+  .find((i) => { const r = i.getBoundingClientRect(); return y < r.top + r.height / 2; }) || null;
+
+$("#nav").addEventListener("dragstart", (e) => {
+  // Or it's text dragged out of the field renaming a project.
+  movingProject = e.target.dataset?.slug;
+  if (!movingProject) return;
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("text/plain", movingProject);
+});
+$("#nav").addEventListener("dragover", (e) => {
+  if (!movingProject) return;
+  e.preventDefault();
+  $("#nav").insertBefore(projectLine, projectAfter(e.clientY));
+});
+$("#nav").addEventListener("dragleave", (e) => { if (!$("#nav").contains(e.relatedTarget)) projectLine.remove(); });
+$("#nav").addEventListener("drop", async (e) => {
+  if (!movingProject) return;
+  e.preventDefault();
+  const before = projectAfter(e.clientY)?.dataset.slug || null;
+  try { await api("POST", `/projects/${encodeURIComponent(movingProject)}/move`, { before }); } catch (err) { toast(err.message); }
+  loadBoard();
+});
+$("#nav").addEventListener("dragend", () => {
+  movingProject = null;
+  projectLine.remove();
+  renderNav();
+});
 
 function startRename(p) {
   closeMenu();
-  const input = el("input", { class: "field", "aria-label": `Rename ${p.name}`, spellcheck: "false", autocomplete: "off" });
+  const input = el("input", { class: "field", "aria-label": tr("Rename {0}", p.name), spellcheck: "false", autocomplete: "off" });
   input.value = p.name;
   renaming = { slug: p.slug, input };
   let finished = false;
@@ -427,7 +514,6 @@ function startRename(p) {
   input.select();
 }
 
-// Links (POST) or unlinks (DELETE) a repo; returns the project, or null after showing the error.
 async function changeRepo(slug, method, repo) {
   try {
     const p = await api(method, `/projects/${encodeURIComponent(slug)}/repos`, { repo });
@@ -443,20 +529,28 @@ async function pickColor(slug, color) {
   } catch (err) { toast(err.message); }
 }
 
+function toggleMenu(name) {
+  const wasOpen = state.menu === name;
+  closeMenu();
+  if (wasOpen) return false;
+  state.menu = name;
+  return true;
+}
+
 function closeMenu() {
   if (!state.menu) return;
   state.menu = null;
   document.querySelector(".menu")?.remove();
   document.querySelectorAll(".nav .menu-open").forEach((i) => i.classList.remove("menu-open"));
   $("#settings").classList.remove("open");
+  $("#network-menu").hidden = true;
+  $("#network").classList.remove("open");
 }
 
-// A click elsewhere closes the menu; one on a "⋯" or the Settings button is left to toggle it.
+// A click on a menu's own button is left to toggle it.
 document.addEventListener("mousedown", (e) => {
-  if (!e.target.closest(".menu, .nav .more, #settings")) closeMenu();
+  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu")) closeMenu();
 });
-// A click outside the task panel closes it. Cards are left to open their own task,
-// and the project menu to do its job.
 document.addEventListener("mousedown", (e) => {
   if (state.task && e.button === 0 && !e.target.closest("#panel, .card, .menu, .search-dialog")) closeTask();
 });
@@ -473,26 +567,34 @@ function renderHeader() {
   const { projects, tasks } = state.board;
   const header = $("#header");
   $("#new-task").hidden = !projects.length;
+  $("#human-only").hidden = !projects.length || isPropertyHidden("human");
+  $("#filter-box").hidden = !projects.length;
+  $("#view").hidden = !projects.length;
+  $("#view").setAttribute("aria-pressed", String(isList()));
+  $("#filters").replaceChildren(...(projects.length ? savedFilters() : []).map((f, i) =>
+    el("span", { class: "chip" }, el("span", {}, queryNodes(f)),
+      el("button", { type: "button", title: tr(`Remove "{0}"`, f), "aria-label": tr("Remove the filter {0}", f),
+                     onclick: () => setFilters(savedFilters().filter((_, j) => j !== i)) }, icon("close")))));
+  $("#human-only").setAttribute("aria-pressed", String(isHumanOnly()));
   if (!projects.length) { header.replaceChildren(); return; }
-  // Plain words for what each piece is: how much is open, and the repos on GitHub.
-  const open = (n) => `${n} open task${n === 1 ? "" : "s"}`;
+  const open = (n) => plural(n, "open task");
   if (!p) {
     const count = projects.reduce((n, p) => n + p.open, 0);
-    header.replaceChildren(el("h1", {}, "All projects"),
-      el("span", { class: "sub" }, `${open(count)} in ${projects.length} project${projects.length === 1 ? "" : "s"}`));
+    header.replaceChildren(el("h1", {}, tr("All projects")),
+      el("span", { class: "sub" }, tr("{0} in {1}", open(count), plural(projects.length, "project"))));
     return;
   }
   header.replaceChildren(
     el("h1", {}, p.name),
     el("span", { class: "sub" }, open(p.open)),
     ...p.repos.map((r) => el("a", { class: "repo-link", href: `https://github.com/${r}`, target: "_blank", rel: "noopener",
-                                    title: `Open ${r} on GitHub` }, icon("github"), r)),
+                                    title: tr("Open {0} on GitHub", r) }, icon("github"), r)),
   );
 }
 
 async function deleteProject(p) {
-  const tasks = p.total ? ` and its ${p.total} task${p.total > 1 ? "s" : ""}, with their comments` : "";
-  if (!confirm(`Delete project ${p.slug}${tasks}? This cannot be undone.`)) return;
+  const tasks = p.total ? tr(" and its {0}, with their comments", plural(p.total, "task")) : "";
+  if (!confirm(tr("Delete project {0}{1}? This cannot be undone.", p.slug, tasks))) return;
   try {
     await api("DELETE", `/projects/${encodeURIComponent(p.slug)}`);
     if (panelTask?.project === p.slug) { fresh = null; closeTask(); }
@@ -503,13 +605,16 @@ async function deleteProject(p) {
 function renderColumns() {
   const { statuses, projects, tasks } = state.board;
   const columns = $("#columns");
+  const inList = isList() && projects.length > 0;
+  columns.hidden = inList;
+  $("#list").hidden = $("#list-tools").hidden = !inList;
   if (!projects.length) {
     state.layout = "";
     columns.style.display = "flex";
     columns.replaceChildren(el("div", { class: "empty" },
-      el("h1", {}, "Welcome to Kanzo"),
-      el("p", {}, "Create your first project in the sidebar. Link it to a GitHub repo and agents working in that repo will find it on their own."),
-      el("button", { class: "btn primary", onclick: showNewProject }, "New project")));
+      el("h1", {}, tr("Welcome to Kanzo")),
+      el("p", {}, tr("Create your first project in the sidebar. Link it to a GitHub repo and agents working in that repo will find it on their own.")),
+      el("button", { class: "btn primary", onclick: showNewProject }, tr("New project"))));
     return;
   }
   columns.style.display = "";
@@ -522,7 +627,7 @@ function renderColumns() {
       const collapsible = status === "backlog" || status === "done";
       const col = el("section", { class: "column", "data-status": status },
         el("h2", {},
-          statusIcon(status), status,
+          statusIcon(status), tr(status),
           el("span", { class: "count" }),
           collapsible ? el("button", { class: "collapse", onclick: (e) => { e.stopPropagation(); setCollapsed(status, !isCollapsed(status)); } }) : null),
         el("div", { class: "cards" }),
@@ -532,34 +637,293 @@ function renderColumns() {
       return col;
     }));
     showCollapsed();
+    $("#bulk-status").replaceChildren(el("option", { value: "", hidden: true }, "Move to…"), ...statuses.map((s) => el("option", { value: s }, s)));
   }
 
   // During a drag the DOM is being moved by hand; refresh once it ends.
-  if (state.dragging) return;
+  if (state.dragging || state.sweeping || state.settling) return;
   const all = state.project === "all";
-  for (const status of statuses) {
-    const col = columns.querySelector(`[data-status="${CSS.escape(status)}"]`);
-    const mine = tasks.filter((t) => t.status === status);
-    // Older done tasks the server left out (see loadBoard).
-    const last = status === statuses[statuses.length - 1];
-    const hidden = last && !state.allDone ? state.board.done_hidden || 0 : 0;
-    const count = mine.length + hidden;
-    col.querySelector("h2 .count").textContent = count ? String(count) : "";
-    const more = hidden
-      ? el("button", { class: "ghost more", onclick: () => { state.allDone = true; loadBoard(); } }, `Show ${hidden} older`)
-      : null;
-    col.querySelector(".cards").replaceChildren(...[more].filter(Boolean), ...mine.map((t) => card(t, all)));
+  const humanOnly = isHumanOnly();
+  const query = filterQuery();
+  $("#filter").classList.toggle("on", query.length > 0);
+  // Filtered, the server's count of older done tasks says nothing about human ones.
+  const filtered = humanOnly || query.length > 0;
+  const hiddenDone = state.allDone ? 0 : state.board.done_hidden || 0;
+  const more = hiddenDone
+    ? el("button", { class: "ghost more", onclick: () => { state.allDone = true; loadBoard(); } },
+         filtered ? tr("Show older") : tr("Show {0} older", hiddenDone))
+    : null;
+  if (inList) {
+    renderList(tasks.filter((t) => !humanOnly || t.human), all, more);
+  } else {
+    for (const status of statuses) {
+      const col = columns.querySelector(`[data-status="${CSS.escape(status)}"]`);
+      const mine = tasks.filter((t) => t.status === status && (!humanOnly || t.human));
+      const last = status === statuses[statuses.length - 1];
+      const count = mine.length + (!last || filtered ? 0 : hiddenDone);
+      col.querySelector("h2 .count").textContent = count ? String(count) : "";
+      col.querySelector(".cards").replaceChildren(...(last && more ? [more] : []), ...mine.map((t) => card(t, all)));
+    }
   }
+  highlight("filter", inList ? $("#list") : columns, wordsOf(query));
+  for (const id of [...state.selected]) {
+    if (!document.querySelector(`.card[data-id="${id}"]`)) state.selected.delete(id);
+  }
+  showSelection();
 }
 
-// Backlog and done, which only grows, start collapsed to a thin strip, as in Trello or
-// Linear, and each browser remembers the choice. Cards can still be dropped on a strip.
+function isList() {
+  return localStorageGet("kanzo.view") === "list";
+}
+
+// Only the view on screen is rendered: every refresh would otherwise build both.
+$("#view").addEventListener("click", () => {
+  localStorageSet("kanzo.view", isList() ? "" : "list");
+  state.layout = "";
+  render();
+});
+for (const [select, name] of [[$("#list-sort"), "kanzo.sort"], [$("#list-group"), "kanzo.group"]]) {
+  select.value = localStorageGet(name) || "";
+  select.addEventListener("change", () => { localStorageSet(name, select.value); renderColumns(); });
+}
+
+function renderList(tasks, all, more) {
+  const { statuses, projects } = state.board;
+  const by = $("#list-sort").value, group = $("#list-group").value;
+  const sorted = !by ? tasks : [...tasks].sort((a, b) =>
+    by === "id" ? a.id - b.id : by === "title" ? a.title.localeCompare(b.title) : b[by].localeCompare(a[by]));
+  const groups = new Map((group === "status" ? statuses : group === "project" ? projects.map((p) => p.slug) : []).map((g) => [g, []]));
+  for (const t of sorted) {
+    for (const g of group === "tags" ? (t.tags.length ? t.tags : [""]) : [group ? t[group] : ""]) {
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(t);
+    }
+  }
+  const names = group === "tags" ? [...groups.keys()].sort((a, b) => !a - !b || a.localeCompare(b)) : [...groups.keys()];
+  $("#list").replaceChildren(...names.flatMap((g) => !groups.get(g).length ? [] : [
+    group ? el("h2", { style: group === "status" ? "text-transform:capitalize" : null }, g || "No tag", el("span", { class: "count" }, String(groups.get(g).length))) : null,
+    ...groups.get(g).map((t) => card(t, all, true)),
+  ]).filter(Boolean), ...(more ? [more] : []));
+}
+
+function showSelection() {
+  $("#bulk").hidden = !state.selected.size;
+  $("#bulk-count").textContent = `${state.selected.size} selected`;
+}
+
+function setSelected(id, on) {
+  if (on) state.selected.add(id); else state.selected.delete(id);
+  // Grouped by tag, a task can have several rows.
+  document.querySelectorAll(`.card[data-id="${id}"]`).forEach((n) => n.classList.toggle("selected", on));
+}
+
+function clearSelection() {
+  state.selected.forEach((id) => setSelected(id, false));
+  showSelection();
+}
+
+// Closes the panel: one or the other, so the bar can't cover it.
+function toggleSelected(id) {
+  if (state.task) closeTask();
+  setSelected(id, !state.selected.has(id));
+  showSelection();
+}
+
+// Drag on empty board space to select, with ⌘ to add to what's selected. Cards are measured once, when
+// the drag starts, so moving the mouse never forces a layout.
+function sweep(down) {
+  const marquee = el("div", { class: "marquee" });
+  const kept = new Set(down.metaKey || down.ctrlKey ? state.selected : []);
+  let cards, x, y, frame = 0;
+  const paint = () => {
+    frame = 0;
+    const x1 = Math.min(down.clientX, x), x2 = Math.max(down.clientX, x), y1 = Math.min(down.clientY, y), y2 = Math.max(down.clientY, y);
+    marquee.style.cssText = `left:${x1}px;top:${y1}px;width:${x2 - x1}px;height:${y2 - y1}px`;
+    for (const { id, r, list } of cards) {
+      // A card scrolled out of its column can't be under the box.
+      const hit = r.right > x1 && r.left < x2 && r.bottom > Math.max(y1, list.top) && r.top < Math.min(y2, list.bottom);
+      if ((hit || kept.has(id)) !== state.selected.has(id)) setSelected(id, !state.selected.has(id));
+    }
+    showSelection();
+  };
+  const move = (e) => {
+    x = e.clientX; y = e.clientY;
+    if (!cards) {
+      if (Math.hypot(x - down.clientX, y - down.clientY) < 4) return;
+      state.sweeping = true;
+      document.body.append(marquee);
+      cards = [...$("#columns").querySelectorAll(".column:not(.collapsed) .card")].map((n) =>
+        ({ id: +n.dataset.id, r: n.getBoundingClientRect(), list: n.parentNode.getBoundingClientRect() }));
+    }
+    if (!frame) frame = requestAnimationFrame(paint);
+  };
+  const up = () => {
+    cancelAnimationFrame(frame);
+    document.removeEventListener("mousemove", move);
+    document.removeEventListener("mouseup", up);
+    marquee.remove();
+    state.sweeping = false;
+    if (cards) renderColumns();
+    else if (!kept.size) clearSelection();
+  };
+  document.addEventListener("mousemove", move);
+  document.addEventListener("mouseup", up);
+}
+
+$("#columns").addEventListener("mousedown", (e) => {
+  const onScrollbar = e.offsetX > e.target.clientWidth || e.offsetY > e.target.clientHeight;
+  if (e.button || onScrollbar || e.target.closest(".card, button, a, .collapsed")) return;
+  e.preventDefault();
+  sweep(e);
+});
+
+async function changeSelected(change) {
+  const ids = state.board.tasks.filter((t) => state.selected.has(t.id)).map((t) => t.id);
+  try { await api("POST", "/tasks/bulk", { ids, ...change }); } catch (err) { toast(err.message); }
+  loadBoard();
+}
+
+$("#bulk").addEventListener("keydown", (e) => {
+  const { name, value } = e.target;
+  if (e.key === "Escape") { e.stopPropagation(); e.target.blur(); clearSelection(); }
+  else if (e.key === "Enter" && name && value.trim()) { changeSelected({ [name]: value }); e.target.value = ""; }
+});
+$("#bulk-status").addEventListener("change", (e) => {
+  changeSelected({ status: e.target.value });
+  e.target.value = "";
+});
+$("#bulk-delete").addEventListener("click", () => {
+  if (confirm(`Delete ${plural(state.selected.size, "task")}, with comments and images? This cannot be undone.`)) changeSelected({ delete: true });
+});
+$("#bulk-clear").addEventListener("click", clearSelection);
+
+function savedFilters() {
+  try { return JSON.parse(localStorageGet("kanzo.filters")) || []; } catch { return []; }
+}
+
+function setFilters(filters) {
+  localStorageSet("kanzo.filters", JSON.stringify(filters));
+  loadBoard();
+}
+
+function filterQuery() {
+  return [...savedFilters(), $("#filter").value].join(" ").trim();
+}
+
+const anyText = () => true;
+const isNumber = (v) => /^[+-]?\d+$/.test(v);
+const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(v);
+const inRange = (side) => (v) => {
+  const ends = v.split("..");
+  return ends.length > 1 ? ends.length === 2 && ends.every(side) : side(v.replace(/^(>=|<=|>|<)/, ""));
+};
+const isField = (v) => ["description", "tags", "url", "comments", "images"].includes(v);
+// What the server takes as each qualifier's value: anything else makes it a plain word.
+const QUALIFIERS = new Map([
+  ["tag", anyText], ["status", anyText], ["project", anyText], ["title", anyText], ["description", anyText],
+  ["url", anyText], ["comment", anyText], ["id", inRange(isNumber)], ["comments", inRange(isNumber)],
+  ["images", inRange(isNumber)], ["created", inRange(isDate)], ["updated", inRange(isDate)],
+  ["is", (v) => v === "human" || v === "waiting"], ["has", isField], ["no", isField],
+]);
+
+// A part of a query, read as the server reads it. Null for a word.
+function qualifierIn(part) {
+  const match = !part.startsWith('"') && part.replace(/"/g, "").toLowerCase().match(/^(-?)([^:]+):(.*)$/);
+  const valid = match && QUALIFIERS.get(match[2]);
+  if (!valid) return null;
+  const [, negated, name, value] = match;
+  // With no value yet it's still being typed; with a wrong one, it's a word.
+  return !value || valid(value) ? { negated: negated === "-", name, value } : null;
+}
+
+// The text to highlight on cards: words, phrases, and what tag:, title: and description: look for.
+function wordsOf(query) {
+  const words = [];
+  for (const part of query.match(/(?:[^\s"]+|"[^"]*"?)+/g) || []) {
+    const qualifier = qualifierIn(part);
+    if (!qualifier) words.push(part.replace(/"/g, "").toLowerCase());
+    else if (!qualifier.negated && ["tag", "title", "description"].includes(qualifier.name)) words.push(qualifier.value);
+  }
+  return words.filter(Boolean);
+}
+
+// A query as text, with its qualifiers marked. Keeps every character, for .query-mirror to line up.
+function queryNodes(query) {
+  return (query.match(/\s+|(?:[^\s"]+|"[^"]*"?)+/g) || []).flatMap((part) => {
+    if (!qualifierIn(part)) return part;
+    const key = part.indexOf(":") + 1;
+    return [el("span", { class: "qualifier-key" }, part.slice(0, key)), part.slice(key)];
+  });
+}
+
+// An input can't color part of its text, so a copy behind it shows it, and the input keeps the caret.
+function paintQuery(input) {
+  const mirror = input.previousElementSibling;
+  mirror.firstElementChild.replaceChildren(...queryNodes(input.value));
+  mirror.scrollLeft = input.scrollLeft;
+}
+
+for (const input of document.querySelectorAll(".query input")) {
+  for (const type of ["input", "scroll", "keyup", "click"]) input.addEventListener(type, () => paintQuery(input));
+}
+
+function highlight(name, root, words) {
+  if (!window.Highlight) return;
+  const re = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "gi");
+  const ranges = [];
+  for (const node of words.length ? root.querySelectorAll(".title, .desc, .tag") : []) {
+    const text = node.firstChild;
+    for (const m of text?.nodeType === Node.TEXT_NODE ? text.data.matchAll(re) : []) {
+      const range = new Range();
+      range.setStart(text, m.index);
+      range.setEnd(text, m.index + m[0].length);
+      ranges.push(range);
+    }
+  }
+  CSS.highlights.set(name, new Highlight(...ranges));
+}
+
+function summary(t, ...extra) {
+  const chips = [...extra.filter(Boolean), ...(isPropertyHidden("tags") ? [] : t.tags.map((tag) => el("span", { class: "tag" }, tag)))];
+  return [
+    t.description ? el("span", { class: "desc" }, plainText(t.description)) : null,
+    chips.length ? el("span", { class: "tags" }, chips) : null,
+  ];
+}
+
+// Only on cards: search rows are buttons, and a link can't sit inside one.
+function urlChip(t) {
+  if (!t.url || isPropertyHidden("url")) return null;
+  return el("a", { class: "tag url", href: t.url, target: "_blank", rel: "noopener", title: t.url, draggable: "false",
+                   onclick: (e) => e.stopPropagation() },
+    icon("url"), t.url.split("/")[2].replace(/^www\./, ""));
+}
+
+// Only on cards, like the URL. Most tasks have no waiting_on at all, to keep the board's reply small.
+function waitChip(t) {
+  return t.waiting_on ? el("span", { class: "waits" }, icon("waits"), `Waits on ${t.waiting_on.map((id) => `#${id}`).join(", ")}`) : null;
+}
+
+// A board on an older version sends no hidden_properties.
+function isPropertyHidden(property) {
+  return (state.board?.hidden_properties || []).includes(property);
+}
+
+function isHumanOnly() {
+  return localStorageGet("kanzo.humanOnly") === "1" && !isPropertyHidden("human");
+}
+
+function setHumanOnly(humanOnly) {
+  localStorageSet("kanzo.humanOnly", humanOnly ? "1" : "0");
+  render();
+}
+
 function isCollapsed(status) {
   return localStorageGet(`kanzo.${status}Collapsed`) !== "0";
 }
 
 function setCollapsed(status, collapsed) {
-  try { localStorage.setItem(`kanzo.${status}Collapsed`, collapsed ? "1" : "0"); } catch {}
+  localStorageSet(`kanzo.${status}Collapsed`, collapsed ? "1" : "0");
   showCollapsed();
 }
 
@@ -577,13 +941,12 @@ function showCollapsed() {
     // to the left one.
     const left = status === "backlog";
     button.replaceChildren(icon(collapsed !== left ? "expand" : "collapse"));
-    button.title = collapsed ? `Show ${status}` : `Collapse ${status}`;
+    button.title = collapsed ? tr("Show {0}", tr(status)) : tr("Collapse {0}", tr(status));
     button.setAttribute("aria-label", button.title);
   }
   columns.style.gridTemplateColumns = cols.map((c) => (c.classList.contains("collapsed") ? "48px" : "minmax(260px, 1fr)")).join(" ");
 }
 
-// A description as one line of plain text for a card: Markdown markers dropped, lines joined.
 function plainText(md) {
   return md.split("\n")
     .map((l) => l.replace(/^\s*(#{1,6}|>|[-*+]|\d+[.)])\s+/, "").replace(/^\[[ xX]\]\s+/, ""))
@@ -594,35 +957,119 @@ function plainText(md) {
     .trim();
 }
 
-function card(t, showProject) {
-  const node = el("div", { class: "card" + (state.task === t.id ? " open" : ""), draggable: "true", "data-id": t.id,
-                           onclick: () => openTask(t.id) },
+// Dragging a selected card takes the others along: they fly behind it, and spread out where it lands.
+const MOTION = { duration: 180, easing: "ease-out" };
+const MOST_FLYING = 30;
+const STACK_TOP = 8;
+
+function calm() {
+  return matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+function inView(card) {
+  const r = card.getBoundingClientRect(), list = card.parentNode.getBoundingClientRect();
+  return r.width > 0 && r.bottom > list.top && r.top < list.bottom;
+}
+
+// The browser draws the dragged image, and only from what's on the page when the drag starts.
+function stackImage(card, count) {
+  const stack = el("div", { class: "stack", style: `width:${card.offsetWidth}px` },
+    card.cloneNode(true), el("span", { class: "stack-count" }, String(count)));
+  document.body.append(stack);
+  requestAnimationFrame(() => stack.remove());
+  return stack;
+}
+
+// A copy above the board, so that its column can't clip it.
+function fly(card, from, to, fade) {
+  const { width, height } = card.getBoundingClientRect();
+  const ghost = card.cloneNode(true);
+  ghost.classList.add("flying");
+  ghost.style.cssText = `left:${from.left}px;top:${from.top}px;width:${width}px;height:${height}px`;
+  document.body.append(ghost);
+  const end = `translate(${to.left - from.left}px,${to.top - from.top}px)`;
+  const flight = ghost.animate([{ transform: "none", opacity: 1 }, { transform: end, opacity: fade ? 0 : 1 }], MOTION);
+  return new Promise((done) => { flight.onfinish = () => { ghost.remove(); done(); }; });
+}
+
+// Makes a change to the board, then glides the cards it moved from where they were.
+function shift(change) {
+  const tops = new Map(calm() ? [] : [...$("#columns").querySelectorAll(".card:not(.gathered)")].filter(inView)
+    .map((c) => [c, c.getBoundingClientRect().top]));
+  change();
+  tops.forEach((top, c) => {
+    const r = c.getBoundingClientRect();
+    if (r.width && r.top !== top) c.animate([{ transform: `translateY(${top - r.top}px)` }, { transform: "none" }], MOTION);
+  });
+}
+
+function gather(group, grabbed) {
+  const to = grabbed.getBoundingClientRect();
+  const others = group.filter((c) => c !== grabbed);
+  if (!calm()) others.filter(inView).slice(0, MOST_FLYING).forEach((c) => fly(c, c.getBoundingClientRect(), to, true));
+  shift(() => {
+    grabbed.classList.add("dragging");
+    others.forEach((c) => c.classList.add("dragging", "gathered"));
+  });
+}
+
+// `place` puts the cards where they land. A refresh waits, as it would replace what's flying.
+async function spread(group, grabbed, from, place) {
+  state.settling = true;
+  shift(() => {
+    place();
+    group.forEach((c) => c.classList.remove("dragging", "gathered"));
+  });
+  const others = calm() ? [] : group.filter((c) => c !== grabbed && inView(c)).slice(0, MOST_FLYING);
+  const flying = calm() || !inView(grabbed) ? others : [...others, grabbed];
+  await Promise.all(flying.map((c) => {
+    const landed = fly(c, from, c.getBoundingClientRect(), false);
+    c.classList.add("landing");
+    return landed.then(() => c.classList.remove("landing"));
+  }));
+  state.settling = false;
+}
+
+// In the list, a row: no drag to reorder, since a sorted list has no one position to drop into.
+function card(t, showProject, row) {
+  const node = el("div", { class: "card" + (row ? " row" : "") + (state.task === t.id ? " open" : "") + (t.waiting_on ? " waiting" : "") + (state.selected.has(t.id) ? " selected" : ""),
+                           draggable: row ? null : "true", "data-id": t.id,
+                           onclick: (e) => { if (e.metaKey || e.ctrlKey) toggleSelected(t.id); else openTask(t.id); } },
+    row ? statusIcon(t.status) : null,
     el("div", { class: "head" },
       el("div", { class: "title" }, t.title),
-      // On "All projects" a dot in the project's colour tells the projects apart.
-      t.human ? el("span", { class: "human-mark", title: "Human task: agents skip it" }, icon("human")) : null,
-      el("span", { class: "num", title: `Copy ${key(t)}`, onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
+      t.human ? el("span", { class: "human-mark", title: tr("Human task: agents skip it") }, icon("human")) : null,
+      el("span", { class: "num", title: tr("Copy {0}", key(t)), onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
         showProject ? el("span", { class: "dot", style: `background:${projectColor(t.project)}` }) : null, `#${t.id}`)),
-    t.description ? el("div", { class: "desc" }, plainText(t.description)) : null,
-    t.tags.length ? el("div", { class: "tags" }, t.tags.map((tag) => el("span", { class: "tag" }, tag))) : null);
+    ...summary(t, waitChip(t), urlChip(t)).slice(row ? 1 : 0));
   node.addEventListener("dragstart", (e) => {
     state.dragging = t.id;
     e.dataTransfer.effectAllowed = "move";
     e.dataTransfer.setData("text/plain", String(t.id));
-    requestAnimationFrame(() => node.classList.add("dragging"));
+    const selected = state.selected.has(t.id) ? [...$("#columns").querySelectorAll(".card.selected")] : [];
+    const group = state.group = selected.length > 1 ? selected : null;
+    if (group) {
+      const r = node.getBoundingClientRect();
+      state.grip = { x: e.clientX - r.left, y: e.clientY - r.top };
+      e.dataTransfer.setDragImage(stackImage(node, group.length), state.grip.x, state.grip.y + STACK_TOP);
+    }
+    requestAnimationFrame(() => { if (group) gather(group, node); else node.classList.add("dragging"); });
   });
-  node.addEventListener("dragend", () => {
+  node.addEventListener("dragend", async () => {
     node.classList.remove("dragging");
     document.querySelectorAll(".drop-line").forEach((d) => d.remove());
     state.dragging = null;
-    // A drop reloads once the move is saved; a cancelled drag puts the card back.
-    if (!state.dropped) loadBoard();
+    const { dropped, group } = state;
     state.dropped = false;
+    state.group = null;
+    // A drop reloads once the move is saved; a cancelled drag puts the card back.
+    if (dropped) return;
+    if (group) await spread(group, node, node.getBoundingClientRect(), () => {});
+    loadBoard();
   });
   return node;
 }
 
-// The whole column takes drops; cards land in its list.
 function wireDrop(col, list, status) {
   const line = el("div", { class: "drop-line" });
   const cardAfter = (y) => {
@@ -645,11 +1092,28 @@ function wireDrop(col, list, status) {
     if (!id) return;
     const after = cardAfter(e.clientY);
     const dragged = document.querySelector(`.card[data-id="${id}"]`);
-    if (dragged) list.insertBefore(dragged, line.parentNode === list ? line : null);
-    line.remove();
+    const spot = line.parentNode === list ? line : null;
     state.dropped = true;
     if (fresh === id) fresh = null;
     const before = after ? Number(after.dataset.id) : null;
+    const { group } = state;
+    if (group) {
+      const from = { left: e.clientX - state.grip.x, top: e.clientY - state.grip.y };
+      const ids = group.map((c) => Number(c.dataset.id));
+      const landed = spread(group, dragged, from, () => {
+        group.forEach((c) => list.insertBefore(c, spot));
+        line.remove();
+      });
+      try {
+        await api("POST", "/tasks/move", { ids, status, before });
+        if (ids.includes(state.task)) refreshTask();
+      } catch (err) { toast(err.message); }
+      await landed;
+      loadBoard();
+      return;
+    }
+    if (dragged) list.insertBefore(dragged, spot);
+    line.remove();
     try {
       await api("POST", `/tasks/${id}/move`, { status, before });
       if (state.task === id) refreshTask();
@@ -658,21 +1122,12 @@ function wireDrop(col, list, status) {
   });
 }
 
-function localStorageGet(k) {
-  try { return localStorage.getItem(k); } catch { return null; }
-}
-
-// ---------- new task ----------
-
-// New task creates the task in todo at once and opens it like any other, with its title
-// selected to type over; its Status field moves it elsewhere. Closed untouched, it is
-// deleted again.
 const NEW_TITLE = "New task";
-let fresh = null; // id of the task just added, until something in it is saved
+let fresh = null;
 
 async function newTask() {
   const { projects } = state.board;
-  if (!projects.length) { toast("Create a project first"); return; }
+  if (!projects.length) { toast(tr("Create a project first")); return; }
   const last = localStorageGet("kanzo.newTaskProject");
   const project = state.project !== "all" ? state.project
     : projects.some((p) => p.slug === last) ? last : projects[0].slug;
@@ -693,12 +1148,20 @@ function dropFresh() {
   api("DELETE", `/tasks/${id}`).then(loadBoard, () => {});
 }
 
-// Leaving the page also counts as closing the task.
+// A reload or a closed tab may never blur the field being typed in.
 window.addEventListener("pagehide", () => {
+  const active = document.activeElement;
+  const fields = !panelTask ? null
+    : active === $("#p-desc") && active.value.trim() !== panelTask.description ? { description: active.value }
+    : active === $("#p-tags") && cleanTags(active.value).join() !== panelTask.tags.join() ? { tags: cleanTags(active.value).join() }
+    : null;
+  if (fields) {
+    fresh = null;
+    fetch(`/api/tasks/${panelTask.id}`, { method: "PATCH", keepalive: true,
+                                          headers: { "Content-Type": "application/json" }, body: JSON.stringify(fields) });
+  }
   if (fresh) fetch(`/api/tasks/${fresh}`, { method: "DELETE", keepalive: true });
 });
-
-// ---------- new project ----------
 
 function showNewProject() {
   $("#project-dialog").hidden = false;
@@ -711,10 +1174,17 @@ function hideNewProject() {
 }
 
 $("#new-task").addEventListener("click", newTask);
+$("#human-only").addEventListener("click", () => setHumanOnly(!isHumanOnly()));
+let filterTimer;
+$("#filter").addEventListener("input", () => { clearTimeout(filterTimer); filterTimer = setTimeout(loadBoard, 120); });
+$("#filter").addEventListener("keydown", (e) => {
+  const box = e.target, text = box.value.trim();
+  if (e.key === "Escape") { e.stopPropagation(); box.value = ""; paintQuery(box); loadBoard(); box.blur(); }
+  else if (e.key === "Enter" && text) { box.value = ""; paintQuery(box); setFilters([...savedFilters(), text]); }
+  else if (e.key === "Backspace" && !box.value && savedFilters().length) setFilters(savedFilters().slice(0, -1));
+});
 $("#new-project-toggle").addEventListener("click", showNewProject);
 $("#new-project-cancel").addEventListener("click", hideNewProject);
-$("#project-dialog").addEventListener("mousedown", (e) => { if (e.target.id === "project-dialog") hideNewProject(); });
-$("#project-dialog").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); hideNewProject(); } });
 $("#new-project").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
@@ -725,20 +1195,24 @@ $("#new-project").addEventListener("submit", async (e) => {
   } catch (err) { toast(err.message); }
 });
 
-// ---------- task panel ----------
-
-// Every field is editable in place and saves when it loses focus.
 const panel = $("#panel");
 let panelTask = null;
+let panelWaits = "";
+// Unsent comments by task, so closing the panel doesn't lose one.
+const drafts = new Map();
+
+const taskLink = (t) => el("button", { type: "button", class: "tag", title: key(t), onclick: () => pick(t) },
+  statusIcon(t.status), el("span", {}, t.title));
 
 async function openTask(id) {
+  clearSelection();
   leavePanelField();
   if (fresh !== id) dropFresh();
   state.task = id;
   editing = {};
   document.querySelectorAll(".card.open").forEach((c) => c.classList.remove("open"));
   document.querySelector(`.card[data-id="${id}"]`)?.classList.add("open");
-  $("#p-comment").value = "";
+  $("#p-comment").value = drafts.get(id) || "";
   pending = [];
   renderPending();
   fit($("#p-comment"));
@@ -772,18 +1246,20 @@ async function refreshTask() {
   try {
     data = await api("GET", `/tasks/${id}`);
   } catch (e) {
-    if (state.task === id && /no task/.test(e.message)) { toast("That task was deleted"); closeTask(); }
+    if (state.task === id && /no task/.test(e.message)) { toast(tr("That task was deleted")); closeTask(); }
     return;
   }
   // Another task may have taken the panel meanwhile.
   if (state.task !== id) return;
-  const { task, comments, images } = data;
+  // A board on an older version sends neither list.
+  const { task, comments, images, waits_on = [], blocks = [] } = data;
   panelTask = task;
+  panelWaits = waits_on.map(key).join(", ");
   $("#p-key").textContent = key(task);
-  $("#p-key").title = `Copy ${key(task)}`;
+  $("#p-key").title = tr("Copy {0}", key(task));
   // Never overwrite what is being typed or picked.
   if (!$("#p-project").contains(document.activeElement)) renderProjectPick(task);
-  for (const [field, value] of [[$("#p-title"), task.title], [$("#p-desc"), task.description], [$("#p-tags"), task.tags.join(", ")]]) {
+  for (const [field, value] of [[$("#p-title"), task.title], [$("#p-desc"), task.description], [$("#p-tags"), task.tags.join(", ")], [$("#p-url"), task.url || ""], [$("#p-waits"), panelWaits]]) {
     if (document.activeElement !== field) { field.value = value; fit(field); }
   }
   showDesc();
@@ -793,6 +1269,9 @@ async function refreshTask() {
   if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, task.status));
   status.value = task.status;
   $("#p-human").checked = task.human;
+  $("#p-waits-links").replaceChildren(...waits_on.map(taskLink));
+  $("#p-blocks").replaceChildren(...blocks.map(taskLink));
+  $("#p-blocks-row").hidden = !blocks.length;
   $("#p-created").replaceChildren(timeEl(task.created_at));
   $("#p-updated").replaceChildren(timeEl(task.updated_at));
   $("#p-comment-count").textContent = comments.length ? String(comments.length) : "";
@@ -806,7 +1285,7 @@ async function refreshTask() {
     const attached = images.filter((i) => i.comment_id === c.id);
     return el("div", { class: "comment" },
       el("div", { class: "who" }, el("b", {}, c.author), " · ", timeEl(c.created_at),
-        el("button", { class: "remove", title: "Delete comment", "aria-label": "Delete comment",
+        el("button", { class: "remove", title: tr("Delete comment"), "aria-label": tr("Delete comment"),
                        onclick: () => deleteComment(c) }, icon("trash"))),
       c.body ? body : null,
       attached.length ? el("div", { class: "thumbs" }, attached.map((i) => thumb(i.file))) : null);
@@ -814,7 +1293,7 @@ async function refreshTask() {
 }
 
 async function deleteComment(c) {
-  if (!confirm("Delete this comment? This cannot be undone.")) return;
+  if (!confirm(tr("Delete this comment? This cannot be undone."))) return;
   try {
     await api("DELETE", `/comments/${c.id}`);
     await refreshTask();
@@ -822,24 +1301,22 @@ async function deleteComment(c) {
   } catch (err) { toast(err.message); }
 }
 
-// The project tag doubles as a picker that moves the task to another project.
 function renderProjectPick(task) {
   const projects = state.board ? state.board.projects.map((p) => p.slug) : [];
   if (!projects.includes(task.project)) projects.push(task.project);
-  const select = el("select", { title: "Project", "aria-label": "Project" },
+  const select = el("select", { title: tr("Project"), "aria-label": tr("Project") },
     ...projects.map((slug) => el("option", { value: slug }, slug)));
   select.value = task.project;
   select.addEventListener("focus", () => startEdit("project"));
   select.addEventListener("blur", () => delete editing.project);
   select.addEventListener("change", () => {
-    try { localStorage.setItem("kanzo.newTaskProject", select.value); } catch {}
+    localStorageSet("kanzo.newTaskProject", select.value);
     patchTask({ project: select.value });
   });
   $("#p-project").replaceChildren(el("label", { class: "tag project-pick" },
     el("span", { class: "dot", style: `background:${projectColor(task.project)}` }), select));
 }
 
-// Textareas grow with their text instead of scrolling.
 function fit(t) {
   if (t.tagName !== "TEXTAREA") return;
   t.style.height = "auto";
@@ -873,7 +1350,6 @@ async function patchTask(fields) {
   } catch (e) { toast(e.message); refreshTask(); }
 }
 
-// Escape undoes the field's edit; on a task just added and not saved yet, it drops the task.
 function cancelField(e, saved) {
   e.stopPropagation();
   if (fresh && fresh === state.task) { closeTask(); return; }
@@ -882,14 +1358,52 @@ function cancelField(e, saved) {
   e.target.blur();
 }
 
+// For writing worth keeping: Esc leaves the field, and leaving it saves. Closing a new task
+// saves what was typed, and drops the task if nothing was.
+function leaveField(e) {
+  e.stopPropagation();
+  if (fresh && fresh === state.task) closeTask();
+  else e.target.blur();
+}
+
+// A page can't open a file: link, so the board does, on the computer it runs on.
+panel.addEventListener("click", async (e) => {
+  const link = e.target.closest('a[href^="file:///"]');
+  if (!link) return;
+  e.preventDefault();
+  try {
+    const path = decodeURIComponent(link.getAttribute("href").slice(7)).replace(/^\/([a-zA-Z]:)/, "$1");
+    await api("POST", "/open", { path });
+  } catch (err) { toast(err.message); }
+});
+
+// "" is the default width. A drag saves and refits only when it ends: browsers send one move a frame.
+function setPanelWidth(width, save) {
+  panel.style.setProperty("--panel-width", width);
+  if (!save) return;
+  localStorageSet("kanzo.panelWidth", width);
+  [$("#p-title"), $("#p-desc"), $("#p-comment")].forEach(fit);
+}
+
+setPanelWidth(localStorageGet("kanzo.panelWidth") || "");
+$("#p-wide").addEventListener("click", () => setPanelWidth(panel.style.getPropertyValue("--panel-width") === "100vw" ? "" : "100vw", true));
+$("#p-edge").addEventListener("dblclick", () => setPanelWidth("", true));
+$("#p-edge").addEventListener("pointerdown", (down) => {
+  const edge = down.target;
+  edge.setPointerCapture(down.pointerId);
+  edge.onpointermove = (e) => setPanelWidth(`${Math.max(360, innerWidth - e.clientX)}px`);
+  edge.onpointerup = () => {
+    edge.onpointermove = edge.onpointerup = null;
+    setPanelWidth(panel.style.getPropertyValue("--panel-width"), true);
+  };
+});
+
 $("#p-close").addEventListener("click", closeTask);
 $("#p-key").addEventListener("click", () => { if (panelTask) copyKey(key(panelTask)); });
 for (const field of [$("#p-title"), $("#p-desc")]) field.addEventListener("input", () => fit(field));
 
-// ⌘↵ in the title or description saves and closes.
 $("#p-title").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); closeTask(); }
-  // The title is one line: Enter, like Tab, goes on to the description.
   else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) { e.preventDefault(); editDesc(); }
   else if (e.key === "Escape") cancelField(e, panelTask ? panelTask.title : "");
 });
@@ -902,7 +1416,7 @@ $("#p-title").addEventListener("blur", (e) => {
 
 $("#p-desc").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); closeTask(); }
-  else if (e.key === "Escape") cancelField(e, panelTask ? panelTask.description : "");
+  else if (e.key === "Escape") leaveField(e);
 });
 $("#p-desc").addEventListener("blur", (e) => {
   if (!panelTask) return;
@@ -911,14 +1425,15 @@ $("#p-desc").addEventListener("blur", (e) => {
   showDesc();
 });
 
-// The description shows rendered, like a comment, and turns into its textarea to edit.
 // Empty, the textarea stays, so its placeholder has something to click.
 function showDesc() {
   const desc = $("#p-desc"), view = $("#p-desc-view");
   const editing = document.activeElement === desc || !desc.value.trim();
   desc.hidden = !editing;
   view.hidden = editing;
-  if (!editing) view.innerHTML = markdown(desc.value);
+  // Hidden, it measured 0, as it does when the task before this one had a description.
+  if (editing) fit(desc);
+  else view.innerHTML = markdown(desc.value);
 }
 
 function editDesc() {
@@ -936,11 +1451,7 @@ $("#p-desc-view").addEventListener("focus", editDesc);
 $("#p-status").addEventListener("change", (e) => patchTask({ status: e.target.value }));
 $("#p-human").addEventListener("change", (e) => patchTask({ human: e.target.checked }));
 
-// ---------- images ----------
-
-// Pasting or dropping an image attaches it, as in ChatGPT: to the task from the title or
-// the description, to the comment being written from the comment box. Text is left alone.
-let pending = []; // images waiting in the comment box, by file name
+let pending = [];
 
 function imagesIn(transfer) {
   if (!transfer) return [];
@@ -949,10 +1460,7 @@ function imagesIn(transfer) {
 }
 
 async function uploadImage(image) {
-  const res = await fetch("/api/images", { method: "POST", headers: { "Content-Type": image.type }, body: image });
-  const reply = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(reply.error || res.statusText);
-  return reply.file;
+  return (await api("POST", "/images", image)).file;
 }
 
 async function attachImages(images, toComment) {
@@ -973,11 +1481,10 @@ async function attachImages(images, toComment) {
   } catch (err) { toast(err.message); }
 }
 
-// A thumbnail that opens the full image; with `onRemove`, an × to take it off.
 function thumb(file, onRemove) {
   return el("div", { class: "thumb" },
-    el("a", { href: `/images/${file}`, target: "_blank", rel: "noopener" }, el("img", { src: `/images/${file}`, alt: "Attached image" })),
-    onRemove ? el("button", { type: "button", class: "remove-image", title: "Remove image", "aria-label": "Remove image", onclick: onRemove }, icon("close")) : null);
+    el("a", { href: `/images/${file}`, target: "_blank", rel: "noopener" }, el("img", { src: `/images/${file}`, alt: tr("Attached image") })),
+    onRemove ? el("button", { type: "button", class: "remove-image", title: tr("Remove image"), "aria-label": tr("Remove image"), onclick: onRemove }, icon("close")) : null);
 }
 
 function renderPending() {
@@ -1009,11 +1516,10 @@ for (const [zone, toComment] of [[$("#p-desc").closest(".section"), false], [$("
   });
 }
 
-// Tags are typed comma-separated and tidied the way the server stores them.
 const cleanTags = (text) => [...new Set(text.split(",").map((t) => t.trim().replace(/\s+/g, " ").toLowerCase()).filter(Boolean))];
 $("#p-tags").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); e.target.blur(); }
-  else if (e.key === "Escape") cancelField(e, panelTask ? panelTask.tags.join(", ") : "");
+  else if (e.key === "Escape") leaveField(e);
 });
 $("#p-tags").addEventListener("blur", (e) => {
   if (!panelTask) return;
@@ -1027,6 +1533,82 @@ for (const [field, f] of [[$("#p-title"), "title"], [$("#p-desc"), "description"
   field.addEventListener("blur", () => delete editing[f]);
 }
 
+$("#p-url").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); e.target.blur(); }
+  else if (e.key === "Escape") cancelField(e, panelTask ? panelTask.url || "" : "");
+});
+$("#p-url").addEventListener("blur", (e) => {
+  if (!panelTask) return;
+  const url = e.target.value.trim();
+  if (url !== (panelTask.url || "")) patchTask({ url });
+  else e.target.value = url;
+});
+
+let waitResults = [], waitSelected = 0, waitRequest = 0, waitTimer;
+
+function closeWaits() {
+  clearTimeout(waitTimer);
+  waitRequest++;
+  waitResults = [];
+  $("#p-waits-list").hidden = true;
+  $("#p-waits").setAttribute("aria-expanded", "false");
+}
+
+// The search behind the filter, for what's typed after the last comma.
+async function findWaits() {
+  const parts = $("#p-waits").value.split(",").map((part) => part.trim());
+  const words = parts[parts.length - 1];
+  if (!words || !panelTask) { closeWaits(); return; }
+  const { id, project } = panelTask;
+  const request = ++waitRequest;
+  try {
+    const found = await api("GET", "/search?q=" + encodeURIComponent(`project:${project} -status:done ${words}`));
+    if (request !== waitRequest) return;
+    waitResults = found.filter((t) => t.id !== id && !parts.includes(key(t))).slice(0, 8);
+    waitSelected = 0;
+    const list = $("#p-waits-list");
+    list.replaceChildren(...waitResults.map((t, i) => el("button", { type: "button", tabindex: "-1", role: "option", class: "result" + (i === 0 ? " selected" : ""),
+                                                                     onmousemove: () => selectWait(i),
+                                                                     // Before the field loses focus, which would save half a word.
+                                                                     onmousedown: (e) => { e.preventDefault(); pickWait(t); } },
+      el("span", { class: "mono" }, `#${t.id}`),
+      el("span", { class: "title" }, t.title),
+      el("span", { class: "meta" }, t.status))));
+    if (!waitResults.length) list.append(el("span", { class: "note" }, "No tasks match."));
+    list.hidden = false;
+    $("#p-waits").setAttribute("aria-expanded", "true");
+    highlight("search", list, wordsOf(words));
+  } catch (err) { toast(err.message); }
+}
+
+function selectWait(i) {
+  const rows = $("#p-waits-list").querySelectorAll(".result");
+  waitSelected = (i + rows.length) % rows.length;
+  rows.forEach((r, j) => r.classList.toggle("selected", j === waitSelected));
+  rows[waitSelected].scrollIntoView({ block: "nearest" });
+}
+
+function pickWait(t) {
+  const input = $("#p-waits");
+  const kept = input.value.split(",").slice(0, -1).map((part) => part.trim()).filter(Boolean);
+  input.value = [...kept, key(t)].join(", ") + ", ";
+  closeWaits();
+}
+
+$("#p-waits").addEventListener("input", () => { clearTimeout(waitTimer); waitTimer = setTimeout(findWaits, 120); });
+$("#p-waits").addEventListener("keydown", (e) => {
+  const listed = waitResults.length > 0;
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && listed) { e.preventDefault(); selectWait(waitSelected + (e.key === "ArrowDown" ? 1 : -1)); }
+  else if (e.key === "Enter") { e.preventDefault(); if (listed) pickWait(waitResults[waitSelected]); else e.target.blur(); }
+  else if (e.key === "Escape" && !$("#p-waits-list").hidden) { e.stopPropagation(); closeWaits(); }
+  else if (e.key === "Escape") cancelField(e, panelWaits);
+});
+$("#p-waits").addEventListener("blur", (e) => {
+  closeWaits();
+  e.target.value = e.target.value.replace(/[,\s]+$/, "");
+  if (panelTask && e.target.value !== panelWaits) patchTask({ waits_on: e.target.value });
+});
+
 $("#p-comment-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const body = $("#p-comment").value.trim();
@@ -1034,6 +1616,7 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
   try {
     await api("POST", `/tasks/${panelTask.id}/comments`, { body, images: pending });
     if (fresh === panelTask.id) fresh = null;
+    drafts.delete(panelTask.id);
     $("#p-comment").value = "";
     pending = [];
     renderPending();
@@ -1042,16 +1625,19 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
     loadBoard();
   } catch (err) { toast(err.message); }
 });
-// The send button is live only once there is something to send.
-$("#p-comment").addEventListener("input", (e) => { $("#p-send").disabled = !e.target.value.trim() && !pending.length; fit(e.target); });
+$("#p-comment").addEventListener("input", (e) => {
+  if (e.target.value) drafts.set(state.task, e.target.value); else drafts.delete(state.task);
+  $("#p-send").disabled = !e.target.value.trim() && !pending.length;
+  fit(e.target);
+});
 $("#p-comment").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $("#p-comment-form").requestSubmit(); }
 });
 
 $("#p-delete").addEventListener("click", async () => {
   if (!panelTask) return;
-  const extra = panelTask.comments ? ` and its ${panelTask.comments} comment${panelTask.comments > 1 ? "s" : ""}` : "";
-  if (!confirm(`Delete ${key(panelTask)}${extra}? This cannot be undone.`)) return;
+  const extra = panelTask.comments ? tr(" and its {0}", plural(panelTask.comments, "comment")) : "";
+  if (!confirm(tr("Delete {0}{1}? This cannot be undone.", key(panelTask), extra))) return;
   try {
     if (fresh === panelTask.id) fresh = null;
     await api("DELETE", `/tasks/${panelTask.id}`);
@@ -1060,16 +1646,13 @@ $("#p-delete").addEventListener("click", async () => {
   } catch (err) { toast(err.message); }
 });
 
-// ---------- search ----------
-
-// The search window, as in ChatGPT: tasks of every project, found by the server, open
-// ones first. Arrows pick, Enter opens, Esc closes. Without words it shows the latest changes.
 let results = [], selected = 0, searchRequest = 0, searchTimer;
 
 function openSearch() {
   closeMenu();
   $("#search-dialog").hidden = false;
   $("#search").value = "";
+  paintQuery($("#search"));
   $("#search").focus();
   runSearch();
 }
@@ -1087,13 +1670,17 @@ async function runSearch() {
     results = found;
     selected = 0;
     $("#search-results").replaceChildren(
-      ...(results.length ? [el("div", { class: "label" }, q ? "Tasks" : "Recent")] : []),
+      ...(results.length ? [el("div", { class: "label" }, q ? tr("Tasks") : tr("Recent"))] : []),
       ...results.map((t, i) => el("button", { type: "button", class: "result" + (i === 0 ? " selected" : ""),
                                              onmousemove: () => select(i), onclick: () => pick(t) },
         el("span", { class: "dot", style: `background:${projectColor(t.project)}` }),
-        el("span", { class: "title" }, t.title),
-        el("span", { class: "meta" }, el("span", { class: "mono" }, key(t)), t.status))),
-      ...(results.length ? [] : [el("div", { class: "note" }, q ? "No tasks match." : "No tasks yet.")]));
+        el("span", { class: "body" }, el("span", { class: "title" }, t.title), ...summary(t)),
+        el("span", { class: "meta" },
+          t.comments ? el("span", { class: "comments", title: plural(t.comments, "comment") },
+                          icon("comment"), String(t.comments)) : null,
+          el("span", { class: "mono" }, key(t)), t.status))),
+      ...(results.length ? [] : [el("div", { class: "note" }, q ? tr("No tasks match.") : tr("No tasks yet."))]));
+    highlight("search", $("#search-results"), wordsOf(q));
   } catch (err) { toast(err.message); }
 }
 
@@ -1105,7 +1692,6 @@ function select(i) {
   rows[selected].scrollIntoView({ block: "nearest" });
 }
 
-// Opens the task, in its own project unless the board shows all of them.
 function pick(t) {
   closeSearch();
   if (state.project !== "all" && state.project !== t.project) setProject(t.project);
@@ -1117,23 +1703,28 @@ $("#search").addEventListener("input", () => { clearTimeout(searchTimer); search
 $("#search").addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); select(selected + (e.key === "ArrowDown" ? 1 : -1)); }
   else if (e.key === "Enter" && results[selected]) { e.preventDefault(); pick(results[selected]); }
-  else if (e.key === "Escape") { e.stopPropagation(); closeSearch(); }
 });
-$("#search-dialog").addEventListener("mousedown", (e) => { if (e.target.id === "search-dialog") closeSearch(); });
-
-// ---------- keyboard, polling, start ----------
 
 document.addEventListener("keydown", (e) => {
   const typing = e.target.closest("input, textarea, select");
+  const plain = !typing && !e.metaKey && !e.ctrlKey;
   if (e.key === "Escape" && state.menu) { closeMenu(); return; }
+  // Only in the installed app: in a browser tab, these keys belong to the browser.
+  if (/^\d$/.test(e.key) && (e.metaKey || e.ctrlKey) && state.board && matchMedia("(display-mode: standalone)").matches) {
+    const { projects } = state.board;
+    const slug = e.key === "0" ? "all" : projects[e.key === "9" ? projects.length - 1 : e.key - 1]?.slug;
+    e.preventDefault();
+    if (slug) setProject(slug);
+  }
   if (e.key === "Escape" && state.task && !typing) closeTask();
-  if ((e.key === "/" && !typing && !e.metaKey && !e.ctrlKey) || (e.key === "k" && (e.metaKey || e.ctrlKey))) {
+  if (e.key === "Escape" && !typing) clearSelection();
+  if ((e.key === "/" && plain) || (e.key === "k" && (e.metaKey || e.ctrlKey))) {
     e.preventDefault();
     openSearch();
   }
-  if (e.key === "n" && !typing && !e.metaKey && !e.ctrlKey) {
-    if (!$("#new-task").hidden) { e.preventDefault(); newTask(); }
-  }
+  if (e.key === "n" && plain && !$("#new-task").hidden) { e.preventDefault(); newTask(); }
+  if (e.key === "f" && plain && !$("#filter-box").hidden) { e.preventDefault(); $("#filter").focus(); }
+  if (e.key === "h" && plain && !$("#human-only").hidden) { e.preventDefault(); setHumanOnly(!isHumanOnly()); }
 });
 
 window.addEventListener("hashchange", () => {
@@ -1143,14 +1734,20 @@ window.addEventListener("hashchange", () => {
   else if (!task && state.task) closeTask();
 });
 
-// Agents change the board through `kanzo mcp`; a cheap counter tells us when.
 async function poll() {
   if (document.hidden) return schedulePoll();
   try {
-    const { changes } = await api("GET", "/changes");
+    const { changes, guests = null } = await api("GET", "/changes");
     $("#offline").hidden = true;
+    if (guests !== state.guests) {
+      state.guests = guests;
+      renderNetwork();
+      if (state.menu === "network") loadNetwork();
+    }
     if (changes !== state.changes) {
       state.changes = changes;
+      // Joining or leaving a board, even from the terminal, shows another board.
+      loadNetwork();
       await loadBoard();
       if (state.task) refreshTask();
     }
@@ -1165,26 +1762,21 @@ async function poll() {
 function schedulePoll() {
   setTimeout(poll, 2000);
 }
-schedulePoll();
 
-// ---------- sync ----------
-
-// Sync runs `kanzo sync`: it commits the board and pulls or pushes it through the data
-// folder's git remote. When both machines changed it, the board asks which to keep.
 let syncing = false;
 
 async function syncNow(keep) {
   if (syncing) return;
   syncing = true;
-  toast("Syncing…");
+  toast(tr("Syncing…"));
   let diverged = null;
   try {
-    const res = await fetch("/api/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keep }) });
-    const reply = await res.json().catch(() => ({}));
-    if (res.ok) { toast(reply.message); loadBoard(); }
-    else if (reply.diverged) diverged = reply;
-    else toast(reply.error || res.statusText);
-  } catch (err) { toast(err.message); }
+    toast((await api("POST", "/sync", { keep })).message);
+    loadBoard();
+  } catch (err) {
+    if (err.data?.diverged) diverged = err.data;
+    else toast(err.message);
+  }
   syncing = false;
   if (diverged) chooseSide(diverged);
 }
@@ -1192,19 +1784,16 @@ async function syncNow(keep) {
 function chooseSide({ first }) {
   const repo = repoName(syncRemote);
   if (first) {
-    // A repo another machine already syncs with: most likely, this machine is joining it.
-    if (confirm(`${repo} already has a board. Use it on this machine?\n\nThis machine's current board is kept in kanzo.db.bak.`)) syncNow("remote");
-    else if (confirm(`Replace the board in ${repo} with this machine's board instead?`)) syncNow("local");
+    if (confirm(tr("{0} already has a board. Use it on this machine?\n\nThis machine's current board is kept in kanzo.db.bak.", repo))) syncNow("remote");
+    else if (confirm(tr("Replace the board in {0} with this machine's board instead?", repo))) syncNow("local");
     return;
   }
-  if (confirm("This machine and another one both changed the board since the last sync, and boards can't be merged.\n\nKeep THIS machine's board, and overwrite the other one?")) syncNow("local");
-  else if (confirm("Take the other machine's board instead? This machine's board is kept in kanzo.db.bak.")) syncNow("remote");
+  if (confirm(tr("This machine and another one both changed the board since the last sync, and boards can't be merged.\n\nKeep THIS machine's board, and overwrite the other one?"))) syncNow("local");
+  else if (confirm(tr("Take the other machine's board instead? This machine's board is kept in kanzo.db.bak."))) syncNow("remote");
 }
 
-// The repo the board syncs with; null before it's set up.
 let syncRemote = null;
 
-// "you/kanzo-data" from any of its URLs.
 function repoName(url) {
   return (url || "").replace(/\.git$/, "").split(/[/:]/).filter(Boolean).slice(-2).join("/");
 }
@@ -1214,7 +1803,6 @@ async function loadSyncRemote() {
   return syncRemote;
 }
 
-// Sync asks for a repo, in Settings, the first time.
 async function sync() {
   closeMenu();
   if (await loadSyncRemote()) syncNow();
@@ -1225,43 +1813,152 @@ $("#sync-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const save = $("#sync-save");
   save.disabled = true;
-  save.textContent = "Checking…";
+  save.textContent = tr("Checking…");
   try {
-    const res = await fetch("/api/sync", { method: "PUT", headers: { "Content-Type": "application/json" },
-                                           body: JSON.stringify({ url: $("#sync-url").value }) });
-    const reply = await res.json().catch(() => ({}));
-    if (res.ok) {
-      syncRemote = reply.remote;
-      closeSettings();
-      syncNow();
-    } else {
-      $("#sync-error").textContent = reply.error || res.statusText;
-      $("#sync-error").hidden = false;
-    }
+    syncRemote = (await api("PUT", "/sync", { url: $("#sync-url").value })).remote;
+    closeSettings();
+    syncNow();
   } catch (err) {
     $("#sync-error").textContent = err.message;
     $("#sync-error").hidden = false;
   }
   save.disabled = false;
-  save.textContent = "Save and sync";
+  save.textContent = tr("Save and sync");
 });
 
-// ---------- menu and settings ----------
+async function loadNetwork() {
+  let net = null;
+  try { net = await api("GET", "/network"); } catch {}
+  setNet(net);
+}
 
-// The Settings button at the bottom of the sidebar opens a menu, as in Claude: Settings,
-// Check for updates and Sync.
+function setNet(net) {
+  state.net = net;
+  // A joined board's count comes from its host, with each check of /api/changes.
+  if (net && net.state !== "joined") state.guests = net.state === "sharing" ? net.guests.length : null;
+  renderNetwork();
+}
+
+function renderNetwork() {
+  const net = state.net;
+  const button = $("#network");
+  // Opened from another computer's browser, the board can't tell which computer it is on.
+  const away = !net && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+  const hosted = net?.state === "joined" || away;
+  const host = net?.host?.replace(/:4242$/, "") || location.hostname;
+  const n = state.guests;
+  const shared = hosted || n != null;
+  const computers = n == null ? "" : tr(": {0} connected", plural(n, "computer"));
+  button.replaceChildren(icon("share"), ...(shared ? [tr("Shared")] : []), ...(shared && n != null ? [el("span", { class: "count" }, String(n))] : []));
+  button.classList.toggle("on", shared);
+  button.title = hosted ? tr("Shared by {0}{1}", host, computers)
+    : shared ? tr("Shared on your network{0}", computers) : tr("Share this board, or join another");
+  if (state.menu === "network") renderNetworkMenu();
+}
+
+// While a change is on its way, the popover keeps showing it.
+let networkBusy = false;
+
+function renderNetworkMenu() {
+  if (networkBusy) return;
+  const net = state.net;
+  const now = net?.state;
+  const share = $("#network-share");
+  share.checked = now === "sharing";
+  share.disabled = !net || now === "joined";
+  $("#network-share-row").classList.toggle("disabled", share.disabled);
+  $("#network-share-note").textContent =
+    !net ? tr("Only the computer with the board can change this")
+    : now === "sharing" ? tr("Other computers join it at {0}", net.addresses.length > 1 ? tr("the address for their network")
+      : net.addresses.length ? tr("this address") : tr("this computer's IP address"))
+    : now === "joined" ? tr("Leave the shared board to share this one")
+    : tr("Other computers on your network can use it");
+  const addresses = $("#network-addresses");
+  addresses.hidden = now !== "sharing" || !net.addresses.length;
+  if (now === "sharing") {
+    addresses.replaceChildren(...net.addresses.map((a) => el("button", { class: "copy", type: "button", title: tr("Copy the address") },
+      el("span", { class: "mono" }, a), icon("copy"))));
+  }
+  const guests = $("#network-guests");
+  guests.hidden = now !== "sharing";
+  if (now === "sharing") {
+    guests.replaceChildren(
+      el("span", { class: "label" }, net.guests.length ? tr("Connected now") : tr("No other computer is connected yet")),
+      ...net.guests.map((g) => el("div", { class: "guest" },
+        el("span", { class: "dot" }), g.name || tr("A browser"), el("span", { class: "address" }, g.address))));
+  }
+  const joined = now === "joined";
+  $("#network-join").hidden = !net;
+  $("#network-join").classList.toggle("disabled", now === "sharing");
+  $("#network-join-text").replaceChildren(joined ? tr("Connected to {0}", net.host) : tr("Join a shared board"),
+    el("span", {}, joined ? tr("This computer uses that board")
+      : now === "sharing" ? tr("Stop sharing to join another board")
+      : tr("The address the sharing computer shows")));
+  $("#network-leave").hidden = !joined;
+  $("#network-join-fields").hidden = joined;
+  $("#join-host").disabled = $("#join-submit").disabled = now === "sharing";
+}
+
+function toggleNetworkMenu() {
+  if (!toggleMenu("network")) return;
+  const button = $("#network");
+  button.classList.add("open");
+  $("#network-error").hidden = true;
+  renderNetworkMenu();
+  const menu = $("#network-menu");
+  menu.hidden = false;
+  const r = button.getBoundingClientRect();
+  menu.style.top = `${r.bottom + 6}px`;
+  menu.style.left = `${Math.max(8, Math.min(r.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8))}px`;
+  loadNetwork();
+}
+
+// Joining or leaving shows another board, so the page reloads.
+async function changeNetwork(change) {
+  $("#network-error").hidden = true;
+  networkBusy = true;
+  let net = state.net;
+  try {
+    net = await api("POST", "/network", change);
+    if (change.action === "join" || change.action === "leave") { location.reload(); return; }
+  } catch (err) {
+    $("#network-error").textContent = err.message;
+    $("#network-error").hidden = false;
+  }
+  networkBusy = false;
+  setNet(net);
+}
+
+$("#network").addEventListener("click", toggleNetworkMenu);
+$("#network-share").addEventListener("change", (e) => changeNetwork({ action: e.target.checked ? "on" : "off" }));
+$("#network-addresses").addEventListener("click", (e) => {
+  const button = e.target.closest(".copy");
+  if (!button) return;
+  copyKey(button.textContent);
+  button.querySelector(".icon").replaceWith(icon("check"));
+  setTimeout(() => button.querySelector(".icon").replaceWith(icon("copy")), 1500);
+});
+$("#network-leave").addEventListener("click", () => changeNetwork({ action: "leave" }));
+$("#network-join").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const submit = $("#join-submit");
+  submit.disabled = true;
+  submit.textContent = tr("Joining…");
+  await changeNetwork({ action: "join", host: $("#join-host").value });
+  submit.disabled = false;
+  submit.textContent = tr("Join");
+});
+
 function toggleSettingsMenu() {
-  const wasOpen = state.menu === "settings";
-  closeMenu();
-  if (wasOpen || !state.board) return;
-  state.menu = "settings";
+  if (!state.board || !toggleMenu("settings")) return;
   const button = $("#settings");
   button.classList.add("open");
   const menu = el("div", { class: "menu", role: "menu", tabindex: "-1" },
-    el("button", { onclick: () => openSettings() }, icon("settings"), "Settings"),
-    el("button", { onclick: () => { closeMenu(); checkForUpdates(); } }, icon("update"), "Check for updates",
+    el("button", { onclick: () => openSettings() }, icon("settings"), tr("Settings")),
+    el("button", { onclick: () => { closeMenu(); checkForUpdates(); } }, icon("update"), tr("Check for updates"),
       el("span", { class: "value" }, `v${state.board.version}`)),
-    el("button", { onclick: sync }, icon("sync"), "Sync"));
+    el("button", { onclick: () => openSettings("about") }, icon("news"), tr("What's new?")),
+    el("button", { onclick: sync }, icon("sync"), tr("Sync")));
   document.body.append(menu);
   const r = button.getBoundingClientRect();
   menu.style.width = `${r.width}px`;
@@ -1272,10 +1969,10 @@ function toggleSettingsMenu() {
 
 $("#settings").addEventListener("click", toggleSettingsMenu);
 
-// The settings window, as in Claude's: categories on the left, their settings on the right.
 function openSettings(section = "board") {
   closeMenu();
   $("#settings-backlog").checked = state.board?.statuses.includes("backlog") ?? false;
+  document.querySelectorAll("[data-property]").forEach((box) => { box.checked = !isPropertyHidden(box.dataset.property); });
   $("#sync-url").value = syncRemote || "";
   $("#sync-create").hidden = !!syncRemote;
   $("#sync-error").hidden = true;
@@ -1289,6 +1986,17 @@ function openSettings(section = "board") {
 function showSection(section) {
   document.querySelectorAll("#settings-nav button").forEach((b) => b.classList.toggle("active", b.dataset.section === section));
   document.querySelectorAll(".settings-pane").forEach((p) => { p.hidden = p.dataset.section !== section; });
+  if (section === "about") loadWhatsNew();
+}
+
+// Fetched when first shown, so the page doesn't carry the notes on every load.
+async function loadWhatsNew() {
+  const notes = $("#whats-new");
+  if (notes.firstChild) return;
+  try {
+    const res = await fetch("/changelog.md");
+    if (res.ok) notes.innerHTML = markdown(await res.text());
+  } catch {}
 }
 
 function closeSettings() {
@@ -1300,22 +2008,40 @@ $("#settings-nav").addEventListener("click", (e) => {
   if (b) showSection(b.dataset.section);
 });
 $("#settings-close").addEventListener("click", closeSettings);
-$("#settings-dialog").addEventListener("mousedown", (e) => { if (e.target.id === "settings-dialog") closeSettings(); });
-$("#settings-dialog").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); closeSettings(); } });
-$("#settings-backlog").addEventListener("change", async (e) => {
-  const box = e.target;
+for (const [dialog, close] of [[$("#project-dialog"), hideNewProject], [$("#search-dialog"), closeSearch],
+                               [$("#settings-dialog"), closeSettings]]) {
+  dialog.addEventListener("mousedown", (e) => { if (e.target === dialog) close(); });
+  dialog.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } });
+}
+async function saveSetting(box, fields) {
   try {
-    await api("PATCH", "/settings", { backlog: box.checked });
+    await api("PATCH", "/settings", fields);
     loadBoard();
   } catch (err) { box.checked = !box.checked; toast(err.message); }
-});
+}
+$("#settings-backlog").addEventListener("change", (e) => saveSetting(e.target, { backlog: e.target.checked }));
+$('.settings-pane[data-section="board"]').append(...["Description", "Tags", "URL", "Human", "Waiting", "Created", "Updated", "Comments", "Images"].map((name) => {
+  const property = name.toLowerCase();
+  return el("label", { class: "setting" }, el("span", { class: "text" }, tr(name)),
+    el("span", { class: "switch" },
+      el("input", { type: "checkbox", "data-property": property, "aria-label": tr(name),
+                    onchange: (e) => saveSetting(e.target, { property, visible: e.target.checked }) }),
+      el("span")));
+}));
+{
+  // The language choice, held in localStorage like the filters. Changing it
+  // reloads, so every string and <html lang> come back in one piece.
+  const pane = $('.settings-pane[data-section="board"]');
+  const choose = el("select", { class: "field", style: "width:auto", "aria-label": tr("Language"),
+                                onchange: (e) => { localStorageSet("kanzo.lang", e.target.value); location.reload(); } },
+    el("option", { value: "en" }, "English"), el("option", { value: "zh-cn" }, "中文"));
+  choose.value = LANG;
+  pane.insertBefore(el("label", { class: "setting" },
+    el("span", { class: "text" }, tr("Language"), el("span", {}, tr("The language of the board's interface"))), choose),
+    pane.querySelector(".setting"));
+}
 $("#settings-update").addEventListener("click", checkForUpdates);
 
-// ---------- update ----------
-
-// Kanzo checks GitHub for a newer release once a day and offers it at the bottom of the
-// sidebar; its menu asks right away. Installing replaces the running board and
-// restarts it, and the page reloads once it's back.
 async function checkUpdate() {
   try {
     showUpdate(await api("GET", "/update"));
@@ -1326,26 +2052,26 @@ function showUpdate({ current, available }) {
   const button = $("#update");
   button.hidden = !available;
   if (!available) return;
-  $("#update-label").textContent = `Update to ${available}`;
-  button.title = `You have ${current}`;
+  $("#update-label").textContent = tr("Update to {0}", available);
+  button.title = tr("You have {0}", current);
   button.onclick = () => {
-    if (confirm(`Update Kanzo from ${current} to ${available}? The board restarts, which takes a few seconds.`)) installUpdate(available);
+    if (confirm(tr("Update Kanzo from {0} to {1}? The board restarts, which takes a few seconds.", current, available))) installUpdate(available);
   };
 }
 
 async function checkForUpdates() {
-  toast("Checking for updates…");
+  toast(tr("Checking for updates…"));
   try {
     const status = await api("GET", "/update?now=1");
     showUpdate(status);
     if (status.available) {
-      if (confirm(`Kanzo ${status.available} is out (you have ${status.current}). Download and install it now? The board restarts.`)) {
+      if (confirm(tr("Kanzo {0} is out (you have {1}). Download and install it now? The board restarts.", status.available, status.current))) {
         installUpdate(status.available);
       }
     } else if (status.latest) {
-      toast(`Kanzo is up to date (${status.current})`);
+      toast(tr("Kanzo is up to date ({0})", status.current));
     } else {
-      toast("Can't reach GitHub to check for updates");
+      toast(tr("Can't reach GitHub to check for updates"));
     }
   } catch (err) { toast(err.message); }
 }
@@ -1354,13 +2080,19 @@ async function installUpdate(available) {
   const button = $("#update");
   button.hidden = false;
   button.disabled = true;
-  $("#update-label").textContent = "Updating…";
+  $("#update-label").textContent = tr("Updating…");
+  let res;
   try {
-    await api("POST", "/update");
+    res = await api("POST", "/update");
   } catch (err) {
     toast(err.message);
     button.disabled = false;
-    $("#update-label").textContent = `Update to ${available}`;
+    $("#update-label").textContent = tr("Update to {0}", available);
+    return;
+  }
+  if (!res.restarting) {
+    $("#update-label").textContent = tr("Restart Kanzo to finish");
+    toast(tr("Kanzo {0} is installed. Restart Kanzo to use it.", available));
     return;
   }
   // The old program answered, then gives way to the new one: wait for it, then reload.
@@ -1371,17 +2103,71 @@ async function installUpdate(available) {
   location.reload();
 }
 
-checkUpdate();
-setInterval(checkUpdate, 24 * 60 * 60 * 1000);
-loadSyncRemote();
+function setRail(on) {
+  document.documentElement.classList.toggle("rail", on);
+  $("#rail").setAttribute("aria-expanded", String(!on));
+  localStorageSet("kanzo.rail", on ? "1" : "");
+}
+setRail(localStorageGet("kanzo.rail") === "1");
+document.documentElement.classList.add("ready");
+$("#rail").addEventListener("click", () => setRail($("#rail").getAttribute("aria-expanded") === "true"));
 
-// Relative times ("5m ago") drift; refresh them now and then.
+// Chromium's browsers ask this only while the board isn't installed; the others never do.
+let installPrompt;
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  installPrompt = e;
+  $("#install").hidden = false;
+});
+window.addEventListener("appinstalled", () => { $("#install").hidden = true; });
+$("#install").addEventListener("click", () => installPrompt.prompt());
+
 setInterval(() => {
   document.querySelectorAll("time[datetime]").forEach((t) => { t.textContent = ago(t.getAttribute("datetime")); });
 }, 60000);
 
-{
-  const { slug, task } = readHash();
-  state.project = slug || localStorageGet("kanzo.project") || "all";
-  loadBoard().then(() => { if (task) openTask(task); });
+// The dictionary is served separately and only fetched when the board isn't
+// English. Everything below waits for it, so the first paint is never half
+// translated, and a missing dictionary just stays English.
+function loadDictionary() {
+  if (LANG === "en") return Promise.resolve();
+  return new Promise((resolve) => {
+    const script = el("script", { src: `/i18n/${LANG}.js` });
+    script.addEventListener("load", () => { try { DICT = ZH_CN; } catch { DICT = null; } resolve(); });
+    script.addEventListener("error", () => resolve());
+    document.head.append(script);
+  });
 }
+
+// Text, title, aria-label and placeholder from index.html: an exact dictionary
+// match swaps them, anything else keeps the English original. Runs once, while
+// the board's dynamic parts are still empty, so no task content is touched.
+function walkStatic() {
+  if (!DICT) return;
+  document.documentElement.lang = LANG === "zh-cn" ? "zh-CN" : "en";
+  for (const node of document.body.querySelectorAll("*")) {
+    for (const attr of ["title", "aria-label", "placeholder"]) {
+      const value = node.getAttribute(attr);
+      if (value && DICT[value]) node.setAttribute(attr, DICT[value]);
+    }
+  }
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.textContent, hit = DICT[text.trim()];
+    if (hit) node.textContent = text.replace(text.trim(), hit);
+  }
+}
+
+loadDictionary().then(() => {
+  walkStatic();
+  checkUpdate();
+  setInterval(checkUpdate, 24 * 60 * 60 * 1000);
+  loadSyncRemote();
+  loadNetwork();
+  schedulePoll();
+  {
+    const { slug, task } = readHash();
+    state.project = slug || localStorageGet("kanzo.project") || "all";
+    loadBoard().then(() => { if (task) openTask(task); });
+  }
+});

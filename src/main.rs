@@ -2,6 +2,9 @@ mod export;
 mod home;
 mod mcp;
 mod service;
+mod share;
+#[cfg(unix)]
+mod stdio;
 mod store;
 mod sync;
 mod update;
@@ -10,7 +13,7 @@ mod web;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::home::Home;
 
@@ -71,18 +74,36 @@ enum Command {
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Share the board with other computers on your network, or stop; without on or off, show whether it is
+    Share {
+        #[arg(value_enum)]
+        state: Option<OnOff>,
+    },
+    /// Use the board another computer shares, from this computer's board and agents
+    Join {
+        /// The address `kanzo share on` printed there, like 192.168.0.12
+        host: String,
+    },
+    /// Stop using the shared board, and go back to this computer's own
+    Leave,
     /// Install the latest release over this Kanzo, and restart the board's service
     Update,
-    /// Start the board automatically at login (macOS and Linux)
+    /// Start the board automatically at login
     Service {
         #[command(subcommand)]
         action: ServiceAction,
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
 #[derive(Subcommand)]
 enum ServiceAction {
-    /// Install and start a service that runs the board at login (LaunchAgent on macOS, systemd on Linux)
+    /// Install and start a service that runs the board at login (LaunchAgent on macOS, systemd on Linux, Task Scheduler on Windows)
     Install,
     /// Stop and remove that service
     Uninstall,
@@ -90,9 +111,13 @@ enum ServiceAction {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    // One thread runs all the async work: the board serves one person, and each
-    // agent starts its own `kanzo mcp`. Database calls run on a few blocking
-    // threads that exit when idle. This keeps kanzo light on small boards.
+    if cfg!(windows)
+        && let Ok(exe) = std::env::current_exe()
+    {
+        update::remove_old_exes(&exe);
+    }
+    // The board serves one person and each agent starts its own `kanzo mcp`, so one async
+    // thread is enough, and blocking threads exit when idle: this keeps kanzo light on small boards.
     let outcome = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(8)
@@ -124,9 +149,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Init { folder: Some(folder) }) => folder.clone(),
         _ => Home::resolve(cli.home)?,
     };
-    let home = Home::open(dir)?;
+    let mut home = Home::open(dir)?;
+    if let Some(port) = cli.port {
+        home.config.port = port;
+    }
     match cli.command {
-        None => web::serve(home, cli.port, !cli.no_open).await,
+        None => web::serve(home, !cli.no_open).await,
         Some(Command::Mcp) => mcp::serve(home).await,
         Some(Command::Prime) => unreachable!("handled above"),
         Some(Command::Init { .. }) => {
@@ -148,14 +176,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Some(Command::Export { format, project, output }) => {
             export::export(&home, format, project.as_deref(), output.as_deref())
         }
+        Some(Command::Share { state }) => {
+            let change = state.map(|s| match s {
+                OnOff::On => share::Change::On,
+                OnOff::Off => share::Change::Off,
+            });
+            network(home, change, !cli.no_open).await
+        }
+        Some(Command::Join { host }) => network(home, Some(share::Change::Join(host)), !cli.no_open).await,
+        Some(Command::Leave) => network(home, Some(share::Change::Leave), !cli.no_open).await,
         Some(Command::Service { action: ServiceAction::Install }) => service::install(&home),
         Some(Command::Service { action: ServiceAction::Uninstall }) => service::uninstall(),
         Some(Command::Update) => unreachable!("handled above"),
     }
 }
 
-/// `kanzo update`: installs the latest release over this program, then restarts the
-/// board's service, if there is one, so it runs the new version too.
 fn update_kanzo() -> anyhow::Result<()> {
     let Some(latest) = update::latest(true) else {
         anyhow::bail!("can't reach GitHub to check for updates");
@@ -171,5 +206,15 @@ fn update_kanzo() -> anyhow::Result<()> {
     } else {
         println!("Updated to {latest}.");
     }
+    Ok(())
+}
+
+async fn network(home: Home, change: Option<share::Change>, open: bool) -> anyhow::Result<()> {
+    let sharing = matches!(change, Some(share::Change::On));
+    let (status, running) = share::request(&home, change).await?;
+    if sharing && !running {
+        return web::serve(home, open).await;
+    }
+    println!("{}", status.message());
     Ok(())
 }

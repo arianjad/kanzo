@@ -1,99 +1,157 @@
-//! `kanzo`: the board page, the small JSON API behind it, and MCP over HTTP at `/mcp`.
-
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::home::Home;
+use crate::share::{self, Change, Net};
 use crate::store::{self, Error, ImagesOf, Store, TaskPatch};
 use crate::{sync, update};
 
 const INDEX: &str = include_str!("index.html");
-/// The largest image the board takes from a paste.
 const IMAGE_LIMIT: usize = 25 * 1024 * 1024;
 const APP_JS: &str = include_str!("app.js");
+const ZH_CN_JS: &str = include_str!("zh-cn.js");
 const LOGO: &[u8] = include_bytes!("logo.png");
+const ICON: &[u8] = include_bytes!("icon.png");
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+const MANIFEST: &str = r##"{"id":"/","name":"Kanzo","start_url":"/","display":"standalone","background_color":"#ffffff","icons":[{"src":"/icon.png","sizes":"192x192 512x512","type":"image/png"}]}"##;
 
-/// Scripts only from this server, so even a bug in the Markdown renderer cannot run
-/// injected script; requests only back to this server.
+/// Scripts only from this server, so even a bug in the Markdown renderer cannot run injected script.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-                   connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+                   connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-pub async fn serve(home: Home, port: Option<u16>, open: bool) -> Result<()> {
-    let port = port.unwrap_or(home.config.port);
-    let listen = home.config.listen;
+pub async fn serve(home: Home, open: bool) -> Result<()> {
+    let port = home.config.port;
+    let guard = Arc::new(Guard::new(port, home.config.listen, Net::load(&home), home.config.hosts.clone()));
     let url = format!("http://localhost:{port}");
-    let listener = match tokio::net::TcpListener::bind(SocketAddr::new(listen, port)).await {
+    let listener = match TcpListener::bind(SocketAddr::new(guard.address(), port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            if is_kanzo(port).await {
+            if share::is_kanzo(&format!("127.0.0.1:{port}")).await {
                 println!("Kanzo is already running at {url}");
                 if open {
-                    open_browser(&url);
+                    open_board(&url, port);
                 }
                 return Ok(());
             }
             bail!("port {port} is used by another program; choose another with --port or in config.toml");
         }
-        Err(e) => return Err(e).context(format!("cannot listen on {listen} port {port}")),
+        Err(e) => return Err(e).context(format!("cannot listen on {} port {port}", guard.address())),
     };
-    let guard = Guard::new(port, !listen.is_loopback(), home.config.hosts.clone());
+    #[cfg(windows)]
+    exit_with_console();
     println!("Kanzo board at {url}, data in {}", home.dir.display());
-    if guard.lan {
-        if let Some(name) = guard.names.iter().find(|n| n.ends_with(".local")) {
-            println!("On your network: http://{name}:{port} (or this machine's IP address)");
+    match guard.net() {
+        Net::Private => {}
+        Net::Joined(host) => println!("It shows the board at {host}."),
+        _ => {
+            println!("{}", guard.status().message());
+            println!("Anyone who can reach port {port} can read and change this board.");
         }
-        println!("Anyone who can reach port {port} can read and change this board.");
     }
     if home.config.mcp_http {
         println!("MCP over HTTP at {url}/mcp");
     }
     if open {
-        open_browser(&url);
+        // It waits to see if there's an app, which must not hold up the board.
+        let url = url.clone();
+        tokio::task::spawn_blocking(move || open_board(&url, port));
     }
     // Cancelling this also ends open MCP streams, which would otherwise hold up shutdown.
     let shutdown = CancellationToken::new();
-    let app = router(home, guard, shutdown.clone());
-    let serve = |listener| {
-        let stop = shutdown.clone();
-        axum::serve(listener, app.clone()).with_graceful_shutdown(async move { stop.cancelled().await }).into_future()
+    let app = router(home.clone(), guard.clone(), shutdown.clone());
+    let serve = |listener, stop: CancellationToken| {
+        let app = app.clone().into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(
+            axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).into_future(),
+        )
     };
+    let mut running = Vec::new();
     // `localhost` is ::1 before 127.0.0.1 on many Linux systems, and not every
     // client (busybox wget, older Node) falls back, so listen on ::1 as well.
-    let v6 = match listen {
-        IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified() => {
-            tokio::net::TcpListener::bind(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)).await.ok()
-        }
-        _ => None,
-    };
+    if let IpAddr::V4(ip) = home.config.listen
+        && (ip.is_loopback() || ip.is_unspecified())
+        && let Ok(v6) = TcpListener::bind(SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port)).await
+    {
+        running.push(serve(v6, shutdown.clone()));
+    }
     let stopper = shutdown.clone();
     tokio::spawn(async move {
         stop_signal().await;
         stopper.cancel();
     });
-    match v6 {
-        Some(v6) => {
-            let (a, b) = tokio::join!(serve(listener), serve(v6));
-            a.and(b)?;
+    #[cfg(unix)]
+    tokio::spawn(restart_when_replaced());
+    let mut listener = listener;
+    loop {
+        let rebind = shutdown.child_token();
+        *guard.rebind.lock().unwrap() = rebind.clone();
+        running.push(serve(listener, rebind.clone()));
+        rebind.cancelled().await;
+        if shutdown.is_cancelled() {
+            break;
         }
-        None => serve(listener).await?,
+        listener = match listen_again(guard.address(), port).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("kanzo: cannot listen on {}: {e}", guard.address());
+                listen_again(home.config.listen, port).await?
+            }
+        };
+    }
+    for task in running {
+        task.await??;
     }
     Ok(())
 }
 
-/// Ctrl-C, or SIGTERM from launchd or systemd stopping the service.
+/// However Kanzo was updated, from Settings, `kanzo update` or a package manager, the board
+/// restarts on the new program, keeping its port and data folder. Open pages then reload.
+#[cfg(unix)]
+async fn restart_when_replaced() {
+    let Some(exe) = update::Exe::current() else { return };
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        tick.tick().await;
+        if !exe.changed() {
+            continue;
+        }
+        let check = exe.clone();
+        let Ok(Some(new)) = tokio::task::spawn_blocking(move || check.replacement().map(|p| p.to_path_buf())).await
+        else {
+            continue;
+        };
+        println!("Kanzo was updated; restarting the board.");
+        eprintln!("kanzo: updated, but cannot restart: {}", update::restart(&new));
+        return;
+    }
+}
+
+/// The old listener takes a moment to let go of the port.
+async fn listen_again(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    for _ in 0..100 {
+        match TcpListener::bind(SocketAddr::new(ip, port)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(Duration::from_millis(20)).await,
+            bound => return bound,
+        }
+    }
+    TcpListener::bind(SocketAddr::new(ip, port)).await
+}
+
 async fn stop_signal() {
     #[cfg(unix)]
     {
@@ -114,23 +172,23 @@ async fn stop_signal() {
     }
 }
 
-fn router(home: Home, guard: Guard, shutdown: CancellationToken) -> Router {
-    let mut app = Router::new();
+fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken) -> Router {
+    let mut shared = Router::new();
     if home.config.mcp_http {
-        app = app.nest_service("/mcp", crate::mcp::http_service(home.clone(), shutdown));
+        shared = shared.nest_service("/mcp", crate::mcp::http_service(home.clone(), shutdown));
     }
-    app.route("/", get(|| async { Html(INDEX) }))
-        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
-        .route("/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], LOGO) }))
+    let shared = shared
         .route("/images/{file}", get(image_file))
-        .route("/api/ping", get(|| async { "kanzo" }))
         .route("/api/changes", get(changes))
         .route("/api/board", get(board))
         .route("/api/search", get(search))
         .route("/api/projects", post(create_project))
         .route("/api/projects/{slug}", patch(update_project).delete(delete_project))
         .route("/api/projects/{slug}/repos", post(link_repo).delete(unlink_repo))
+        .route("/api/projects/{slug}/move", post(move_project))
         .route("/api/tasks", post(create_task))
+        .route("/api/tasks/bulk", post(bulk_tasks))
+        .route("/api/tasks/move", post(move_tasks))
         .route("/api/tasks/{id}", get(get_task).patch(update_task).delete(delete_task))
         .route("/api/tasks/{id}/move", post(move_task))
         .route("/api/tasks/{id}/comments", post(add_comment))
@@ -138,42 +196,115 @@ fn router(home: Home, guard: Guard, shutdown: CancellationToken) -> Router {
         .route("/api/images", post(save_image).layer(DefaultBodyLimit::max(IMAGE_LIMIT)))
         .route("/api/images/{id}", delete(delete_image))
         .route("/api/tasks/{id}/images", post(attach_image))
-        .route("/api/update", get(update_status).post(update_now))
         .route("/api/sync", get(sync_status).post(sync_now).put(sync_repo))
         .route("/api/settings", patch(update_settings))
-        .layer(middleware::from_fn_with_state(Arc::new(guard), protect))
+        .route_layer(middleware::from_fn_with_state(guard.clone(), forward));
+    Router::new()
+        .route("/", get(|| async { Html(INDEX) }))
+        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
+        .route(
+            "/i18n/zh-cn.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], ZH_CN_JS) }),
+        )
+        .route("/logo.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], LOGO) }))
+        .route("/icon.png", get(|| async { ([(header::CONTENT_TYPE, "image/png")], ICON) }))
+        .route("/changelog.md", get(|| async { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], CHANGELOG) }))
+        .route(
+            "/manifest.webmanifest",
+            get(|| async { ([(header::CONTENT_TYPE, "application/manifest+json")], MANIFEST) }),
+        )
+        .route("/api/ping", get(|| async { "kanzo" }))
+        .route("/api/update", get(update_status).post(update_now))
+        .route("/api/network", get(network).post(change_network).route_layer(middleware::from_fn(this_computer)))
+        // Not forwarded by a joined board either: the files are on this computer.
+        .route("/api/open", post(open_file).route_layer(middleware::from_fn(this_computer)))
+        .merge(shared)
+        .layer(Extension(guard.clone()))
+        .layer(middleware::from_fn_with_state(guard, protect))
+        .layer(middleware::map_response(stamp_version))
         .with_state(Arc::new(home))
 }
 
-/// Which Host headers the board answers to.
-///
-/// DNS rebinding needs a domain name the attacker controls, so the board only
-/// accepts `localhost`, IP addresses and, when it listens on the network, this
-/// machine's own names. It never accepts other domain names, except the `hosts`
-/// set in config.toml.
-struct Guard {
-    port: u16,
-    lan: bool,
-    /// This machine's names, like `pi` and `pi.local`; filled only when `lan`.
-    names: Vec<String>,
-    /// Names from config.toml for a proxy in front of the board, on any port.
-    hosts: Vec<String>,
+/// Pages compare it with the version they loaded with, and reload after an update. Set on
+/// the way out, so a joined board's forwarded replies carry this computer's version, not the host's.
+async fn stamp_version(mut res: Response) -> Response {
+    res.headers_mut().insert("x-kanzo-version", HeaderValue::from_static(update::CURRENT));
+    res
 }
 
+/// DNS rebinding needs a domain name the attacker controls, so the board only accepts
+/// `localhost`, IP addresses, this machine's own names, and the `hosts` set in config.toml.
+struct Guard {
+    port: u16,
+    listen: IpAddr,
+    net: Mutex<Net>,
+    guests: Mutex<HashMap<IpAddr, (Instant, Option<String>)>>,
+    names: OnceLock<Vec<String>>,
+    /// Names from config.toml for a proxy in front of the board, on any port.
+    hosts: Vec<String>,
+    rebind: Mutex<CancellationToken>,
+}
+
+/// A guest's board asks every 2 seconds while it's on screen.
+const GUEST_GONE: Duration = Duration::from_secs(30);
+
 impl Guard {
-    fn new(port: u16, lan: bool, hosts: Vec<String>) -> Self {
-        let mut names = Vec::new();
-        if lan {
-            let run = |cmd: &str, args: &[&str]| {
-                std::process::Command::new(cmd)
-                    .args(args)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase())
-            };
+    fn new(port: u16, listen: IpAddr, net: Net, hosts: Vec<String>) -> Self {
+        Self {
+            port,
+            listen,
+            net: Mutex::new(net),
+            guests: Mutex::default(),
+            names: OnceLock::new(),
+            hosts,
+            rebind: Mutex::default(),
+        }
+    }
+
+    fn net(&self) -> Net {
+        self.net.lock().unwrap().clone()
+    }
+
+    fn lan(&self) -> bool {
+        self.net() == Net::Sharing
+    }
+
+    fn address(&self) -> IpAddr {
+        if self.lan() && self.listen.is_loopback() { Ipv4Addr::UNSPECIFIED.into() } else { self.listen }
+    }
+
+    fn set(&self, net: Net) {
+        let before = self.address();
+        *self.net.lock().unwrap() = net;
+        if self.address() != before {
+            self.rebind.lock().unwrap().cancel();
+        }
+        if !self.lan() {
+            self.guests.lock().unwrap().clear();
+        }
+    }
+
+    fn guests(&self) -> Vec<share::Guest> {
+        let mut guests = self.guests.lock().unwrap();
+        guests.retain(|_, (seen, _)| seen.elapsed() < GUEST_GONE);
+        let mut list: Vec<share::Guest> =
+            guests.iter().map(|(ip, (_, name))| share::Guest { name: name.clone(), address: *ip }).collect();
+        list.sort_by_key(|g| g.address);
+        list
+    }
+
+    fn status(&self) -> share::Status {
+        share::Status::new(&self.net(), self.port, self.guests())
+    }
+
+    fn names(&self) -> &[String] {
+        self.names.get_or_init(|| {
+            use std::process::Command;
+            let run = |cmd: &mut Command| crate::home::output(cmd).ok().map(|n| n.to_ascii_lowercase());
             // macOS keeps its Bonjour name apart; `hostname` there can be a DHCP address.
-            let found = [run("scutil", &["--get", "LocalHostName"]), run("hostname", &[])];
+            let found =
+                [run(Command::new("scutil").args(["--get", "LocalHostName"])), run(&mut Command::new("hostname"))];
+            let mut names = Vec::new();
             for full in found.into_iter().flatten().filter(|n| !n.is_empty() && n.parse::<IpAddr>().is_err()) {
                 let short = full.split('.').next().unwrap_or_default().to_string();
                 for name in [format!("{short}.local"), full, short] {
@@ -182,8 +313,8 @@ impl Guard {
                     }
                 }
             }
-        }
-        Self { port, lan, names, hosts }
+            names
+        })
     }
 
     fn allows(&self, host: &str) -> bool {
@@ -202,14 +333,30 @@ impl Guard {
         if name.eq_ignore_ascii_case("localhost") || ip.is_some_and(|ip| ip.is_loopback()) {
             return true;
         }
-        self.lan && (ip.is_some() || self.names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+        self.lan() && (ip.is_some() || self.names().iter().any(|n| n.eq_ignore_ascii_case(name)))
     }
 }
 
-/// Refuses requests for a Host this board does not answer to, and browser
-/// requests sent from any page other than the board itself. Adds security
-/// headers to every reply.
+fn guest(req: &Request) -> Option<IpAddr> {
+    req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()).filter(|ip| !ip.is_loopback())
+}
+
+async fn forward(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
+    match guard.net() {
+        Net::Joined(host) => share::forward(&host, req).await,
+        _ => next.run(req).await,
+    }
+}
+
+async fn this_computer(req: Request, next: Next) -> Response {
+    match guest(&req) {
+        Some(_) => fail(StatusCode::FORBIDDEN, "only the computer with the board can do that").into_response(),
+        None => next.run(req).await,
+    }
+}
+
 async fn protect(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> Response {
+    let guest = guest(&req);
     let ok = {
         let header = |name| req.headers().get(name).and_then(|h: &HeaderValue| h.to_str().ok());
         let host = header(header::HOST).unwrap_or("");
@@ -222,8 +369,18 @@ async fn protect(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> R
             };
             rest.eq_ignore_ascii_case(host)
         };
-        guard.allows(host) && header(header::ORIGIN).is_none_or(same_origin)
+        guard.allows(host) && header(header::ORIGIN).is_none_or(same_origin) && (guest.is_none() || guard.lan())
     };
+    if let Some(ip) = guest.filter(|_| ok) {
+        let name =
+            req.headers().get(share::COMPUTER_HEADER).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        let mut guests = guard.guests.lock().unwrap();
+        let guest = guests.entry(ip).or_insert((Instant::now(), None));
+        guest.0 = Instant::now();
+        if name.is_some() {
+            guest.1 = name;
+        }
+    }
     let mut res = if ok {
         next.run(req).await
     } else {
@@ -239,20 +396,14 @@ async fn protect(State(guard): State<Arc<Guard>>, req: Request, next: Next) -> R
 
 type Shared = State<Arc<Home>>;
 
-/// Runs `f` with a fresh connection on a blocking thread and answers with JSON.
 async fn with_store<T: Serialize + Send + 'static>(
     home: Arc<Home>,
     f: impl FnOnce(&Home, &Store) -> store::Result<T> + Send + 'static,
 ) -> Response {
-    let outcome = tokio::task::spawn_blocking(move || {
-        let store = home.store()?;
-        f(&home, &store)
-    })
-    .await;
-    let error = match outcome {
+    let error = match blocking(move || f(&home, &home.store()?)).await {
         Ok(Ok(v)) => return Json(v).into_response(),
         Ok(Err(e)) => e,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => return e.into_response(),
     };
     let code = match error {
         Error::NotFound(_) => StatusCode::NOT_FOUND,
@@ -260,11 +411,28 @@ async fn with_store<T: Serialize + Send + 'static>(
         Error::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
         Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (code, Json(json!({ "error": error.to_string() }))).into_response()
+    fail(code, error).into_response()
 }
 
-/// What the page compares to see if anything changed: the change counter, plus
-/// the database file's identity so a board pulled by `kanzo sync` always reloads.
+type Reply = Result<Response, Fail>;
+
+pub struct Fail(StatusCode, String);
+
+pub fn fail(code: StatusCode, error: impl std::fmt::Display) -> Fail {
+    Fail(code, error.to_string())
+}
+
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Fail> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+/// The database file's identity is part of it so a board pulled by `kanzo sync` always reloads.
 fn change_token(home: &Home, s: &Store) -> store::Result<String> {
     Ok(format!("{}-{}", s.changes()?, home.db_identity()))
 }
@@ -272,28 +440,30 @@ fn change_token(home: &Home, s: &Store) -> store::Result<String> {
 #[derive(Serialize)]
 struct Changes {
     changes: String,
+    guests: Option<usize>,
 }
 
-async fn changes(State(home): Shared) -> Response {
-    with_store(home, |h, s| Ok(Changes { changes: change_token(h, s)? })).await
+async fn changes(State(home): Shared, Extension(guard): Extension<Arc<Guard>>) -> Response {
+    let guests = guard.lan().then(|| guard.guests().len());
+    with_store(home, move |h, s| Ok(Changes { changes: change_token(h, s)?, guests })).await
 }
 
-/// Done tasks the board gets unless it asks for all: the newest, which are all it shows.
 /// The done column only grows, and every change reloads the board.
 const DONE_SHOWN: usize = 50;
 
 #[derive(Deserialize)]
 struct BoardQuery {
     project: Option<String>,
-    /// "all" for every done task.
     done: Option<String>,
+    #[serde(default)]
+    q: String,
 }
 
-/// The whole board, serialized straight from the store's rows.
 #[derive(Serialize)]
 struct Board {
     changes: String,
     done_hidden: usize,
+    hidden_properties: Vec<String>,
     projects: Vec<store::Project>,
     statuses: Vec<String>,
     tasks: Vec<store::Task>,
@@ -307,10 +477,15 @@ async fn board(State(home): Shared, Query(q): Query<BoardQuery>) -> Response {
             None => None,
         };
         let keep_done = (q.done.as_deref() != Some("all")).then_some(DONE_SHOWN);
-        let (tasks, done_hidden) = s.list_tasks_keeping_done(project.map(|p| p.id), None, keep_done)?;
+        let (mut tasks, done_hidden) = s.list_tasks_keeping_done(project.map(|p| p.id), None, keep_done)?;
+        if !q.q.trim().is_empty() {
+            let found: HashSet<i64> = s.search(&q.q, None)?.into_iter().map(|t| t.id).collect();
+            tasks.retain(|t| found.contains(&t.id));
+        }
         Ok(Board {
             changes: change_token(h, s)?,
             done_hidden,
+            hidden_properties: s.hidden_properties()?,
             projects: s.list_projects()?,
             statuses: s.statuses().to_vec(),
             tasks,
@@ -326,9 +501,8 @@ struct SearchQuery {
     q: String,
 }
 
-/// Tasks of every project matching the search, for the search window.
 async fn search(State(home): Shared, Query(q): Query<SearchQuery>) -> Response {
-    with_store(home, move |_, s| s.search(&q.q, 30)).await
+    with_store(home, move |_, s| s.search(&q.q, Some(30))).await
 }
 
 #[derive(Deserialize)]
@@ -364,6 +538,15 @@ async fn update_project(State(home): Shared, Path(slug): Path<String>, Json(p): 
 }
 
 #[derive(Deserialize)]
+struct ProjectMove {
+    before: Option<String>,
+}
+
+async fn move_project(State(home): Shared, Path(slug): Path<String>, Json(m): Json<ProjectMove>) -> Response {
+    with_store(home, move |_, s| s.move_project(&slug, m.before.as_deref())).await
+}
+
+#[derive(Deserialize)]
 struct RepoLink {
     repo: String,
 }
@@ -388,38 +571,50 @@ async fn delete_project(State(home): Shared, Path(slug): Path<String>) -> Respon
 struct NewTask {
     project: String,
     title: String,
-    #[serde(default)]
-    description: String,
+    description: Option<String>,
 }
 
 async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
     with_store(home, move |_, s| {
         let project = s.find_project(&t.project)?;
-        s.create_task_in(project.id, None, &t.title, &t.description)
+        s.create_task_in(project.id, &t.title, TaskPatch { description: t.description, ..Default::default() })
     })
     .await
 }
 
-/// Board settings, kept in kanzo.db so they sync with the board.
 #[derive(Deserialize)]
-struct Settings {
-    backlog: bool,
+#[serde(untagged)]
+enum Settings {
+    Backlog { backlog: bool },
+    Property { property: String, visible: bool },
 }
 
 async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Response {
-    with_store(home, move |_, s| s.set_backlog(r.backlog)).await
+    with_store(home, move |_, s| match r {
+        Settings::Backlog { backlog } => s.set_backlog(backlog),
+        Settings::Property { property, visible } => s.set_property(&property, visible),
+    })
+    .await
 }
 
 #[derive(Serialize)]
 struct TaskReply {
+    blocks: Vec<store::TaskLink>,
     comments: Vec<store::Comment>,
     images: Vec<store::Image>,
     task: store::Task,
+    waits_on: Vec<store::TaskLink>,
 }
 
 async fn get_task(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |_, s| {
-        Ok(TaskReply { comments: s.list_comments(id)?, images: s.list_images(id)?, task: s.get_task(id)? })
+        Ok(TaskReply {
+            blocks: s.task_links(id, true)?,
+            comments: s.list_comments(id)?,
+            images: s.list_images(id)?,
+            task: s.get_task(id)?,
+            waits_on: s.task_links(id, false)?,
+        })
     })
     .await
 }
@@ -432,6 +627,8 @@ struct Patch {
     project: Option<String>,
     tags: Option<String>,
     human: Option<bool>,
+    url: Option<String>,
+    waits_on: Option<String>,
     /// The edited fields as the person saw them when they started editing.
     base: Option<Base>,
 }
@@ -444,6 +641,7 @@ struct Base {
     project: Option<String>,
     tags: Option<Vec<String>>,
     human: Option<bool>,
+    url: Option<String>,
 }
 
 async fn update_task(State(home): Shared, Path(id): Path<i64>, Json(p): Json<Patch>) -> Response {
@@ -464,6 +662,7 @@ fn patch_task(s: &Store, id: i64, p: Patch) -> store::Result<serde_json::Value> 
                 project: b.project.unwrap_or(t.project),
                 tags: b.tags.unwrap_or(t.tags),
                 human: b.human.unwrap_or(t.human),
+                url: b.url.unwrap_or(t.url),
                 ..t
             })
         }
@@ -476,6 +675,8 @@ fn patch_task(s: &Store, id: i64, p: Patch) -> store::Result<serde_json::Value> 
         project_id,
         tags: p.tags,
         human: p.human,
+        url: p.url,
+        waits_on: p.waits_on,
     };
     Ok(match s.update_task(id, patch, seen.as_ref())? {
         store::Updated::Applied(t) => json!(t),
@@ -493,15 +694,48 @@ async fn move_task(State(home): Shared, Path(id): Path<i64>, Json(m): Json<Move>
     with_store(home, move |_, s| s.move_task(id, &m.status, m.before)).await
 }
 
+#[derive(Deserialize)]
+struct MoveMany {
+    ids: Vec<i64>,
+    status: String,
+    before: Option<i64>,
+}
+
+async fn move_tasks(State(home): Shared, Json(m): Json<MoveMany>) -> Response {
+    with_store(home, move |_, s| s.move_tasks(&m.ids, &m.status, m.before)).await
+}
+
 async fn delete_task(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |h, s| h.deleting_images(s, ImagesOf::Task(id), || s.delete_task(id))).await
+}
+
+#[derive(Deserialize)]
+struct Bulk {
+    ids: Vec<i64>,
+    status: Option<String>,
+    #[serde(default)]
+    add_tags: String,
+    #[serde(default)]
+    remove_tags: String,
+    #[serde(default)]
+    delete: bool,
+}
+
+async fn bulk_tasks(State(home): Shared, Json(b): Json<Bulk>) -> Response {
+    with_store(home, move |h, s| {
+        if b.delete {
+            h.deleting_images(s, ImagesOf::Tasks(b.ids.clone()), || s.delete_tasks(&b.ids))
+        } else {
+            s.update_tasks(&b.ids, b.status.as_deref(), &b.add_tags, &b.remove_tags)
+        }
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 struct NewComment {
     #[serde(default)]
     body: String,
-    /// Files saved by `/api/images`, attached to the comment.
     #[serde(default)]
     images: Vec<String>,
 }
@@ -529,36 +763,31 @@ async fn attach_image(State(home): Shared, Path(id): Path<i64>, Json(a): Json<At
     .await
 }
 
-/// Removes an image from its task or comment, and its file once nothing uses it.
 async fn delete_image(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |h, s| h.deleting_images(s, ImagesOf::Image(id), || s.delete_image(id))).await
 }
 
-/// Fails unless `file` is an image saved by `/api/images`.
 fn image_saved(home: &Home, file: &str) -> store::Result<()> {
-    if store::valid_image_file(file) && home.dir.join("images").join(file).is_file() {
+    if store::valid_image_file(file) && home.images().join(file).is_file() {
         Ok(())
     } else {
         Err(Error::Invalid(format!("no saved image {file:?}; paste it again")))
     }
 }
 
-/// An attached image. Its name is its content's hash, so it never changes and can be cached for good.
+/// Named by its content's hash, so it never changes and can be cached for good.
 async fn image_file(State(home): Shared, Path(file): Path<String>) -> Response {
-    let mime = match file.rsplit_once('.').map(|(_, ext)| ext) {
-        Some("png") => "image/png",
-        Some("jpg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let ext = file.rsplit_once('.').map(|(_, ext)| ext);
+    let Some((_, mime)) = store::IMAGE_TYPES.iter().find(|(e, _)| Some(*e) == ext) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     if !store::valid_image_file(&file) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let path = home.dir.join("images").join(&file);
+    let path = home.images().join(&file);
     match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
         Ok(Ok(bytes)) => {
-            ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], bytes)
+            ([(header::CONTENT_TYPE, *mime), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], bytes)
                 .into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -569,81 +798,83 @@ async fn delete_comment(State(home): Shared, Path(id): Path<i64>) -> Response {
     with_store(home, move |h, s| h.deleting_images(s, ImagesOf::Comment(id), || s.delete_comment(id))).await
 }
 
-/// Saves a pasted or dropped image in the data folder's `images/` and answers with its
-/// file name and path; the board then attaches it to a task or a comment. Files are
-/// named by their content, so the same image saved twice is stored once.
-async fn save_image(State(home): Shared, headers: HeaderMap, body: Bytes) -> Response {
-    let ext = match headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-        Some("image/png") => "png",
-        Some("image/jpeg") => "jpg",
-        Some("image/gif") => "gif",
-        Some("image/webp") => "webp",
-        _ => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "paste a PNG, JPEG, GIF or WebP image" })))
-                .into_response();
-        }
+async fn save_image(State(home): Shared, headers: HeaderMap, body: Bytes) -> Reply {
+    let mime = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let Some((ext, _)) = store::IMAGE_TYPES.iter().find(|(_, m)| Some(*m) == mime) else {
+        return Err(fail(StatusCode::BAD_REQUEST, "paste a PNG, JPEG, GIF or WebP image"));
     };
     if body.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "the image is empty" }))).into_response();
+        return Err(fail(StatusCode::BAD_REQUEST, "the image is empty"));
     }
-    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<std::path::PathBuf> {
+    let path = blocking(move || -> std::io::Result<std::path::PathBuf> {
         use std::hash::{Hash, Hasher};
-        let dir = home.dir.join("images");
-        std::fs::create_dir_all(&dir)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.hash(&mut hasher);
-        let path = dir.join(format!("{:016x}.{ext}", hasher.finish()));
+        let path = home.images().join(format!("{:016x}.{ext}", hasher.finish()));
         if !path.exists() {
-            // Write to a temporary name first, so a half-written image never has the real one.
-            let partial = path.with_extension("part");
-            std::fs::write(&partial, &body)?;
-            std::fs::rename(&partial, &path)?;
+            crate::home::write_whole(&path, &body)?;
         }
         Ok(path)
     })
-    .await;
-    match saved {
-        Ok(Ok(path)) => {
-            let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            Json(json!({ "file": file, "path": path.display().to_string() })).into_response()
+    .await?
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot save the image: {e}")))?;
+    let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Json(json!({ "file": file, "path": path.display().to_string() })).into_response())
+}
+
+async fn network(Extension(guard): Extension<Arc<Guard>>) -> Response {
+    Json(guard.status()).into_response()
+}
+
+async fn change_network(
+    State(home): Shared,
+    Extension(guard): Extension<Arc<Guard>>,
+    Json(change): Json<Change>,
+) -> Response {
+    match share::change(&home, change).await {
+        Ok(net) => {
+            guard.set(net);
+            Json(guard.status()).into_response()
         }
-        Ok(Err(e)) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("cannot save the image: {e}") })))
-                .into_response()
-        }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e).into_response(),
     }
 }
 
 #[derive(Deserialize)]
+struct OpenFile {
+    path: std::path::PathBuf,
+}
+
+async fn open_file(State(home): Shared, Json(o): Json<OpenFile>) -> Reply {
+    blocking(move || home.open_file(&o.path)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+#[derive(Deserialize)]
 struct SyncRequest {
-    /// "local" or "remote", once the board has asked which side to keep.
     #[serde(default)]
     keep: Option<String>,
 }
 
-/// The board's sync button: the same as `kanzo sync`, without git ever prompting. When
-/// both sides changed, answers 409 with `diverged`, and the board asks which side to keep.
-async fn sync_now(State(home): Shared, Json(r): Json<SyncRequest>) -> Response {
+async fn sync_now(State(home): Shared, Json(r): Json<SyncRequest>) -> Reply {
     let keep = match r.keep.as_deref() {
         Some("local") => Some(sync::Keep::Local),
         Some("remote") => Some(sync::Keep::Remote),
         _ => None,
     };
-    match tokio::task::spawn_blocking(move || sync::sync(&home, keep, false)).await {
-        Ok(Ok(message)) => Json(json!({ "message": message })).into_response(),
-        Ok(Err(e)) => match e.downcast_ref::<sync::Diverged>() {
+    let synced = blocking(move || sync::sync(&home, keep, false)).await?;
+    Ok(match synced {
+        Ok(message) => Json(json!({ "message": message })).into_response(),
+        Err(e) => match e.downcast_ref::<sync::Diverged>() {
             Some(d) => (StatusCode::CONFLICT, Json(json!({ "error": d.message, "diverged": true, "first": d.first })))
                 .into_response(),
-            None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("{e:#}") }))).into_response(),
+            None => fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
         },
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
-    }
+    })
 }
 
-/// The repo the board syncs with, `null` before sync is set up.
 async fn sync_status(State(home): Shared) -> Response {
-    let remote = tokio::task::spawn_blocking(move || sync::remote_url(&home)).await.ok().flatten();
+    let remote = blocking(move || sync::remote_url(&home)).await.ok().flatten();
     Json(json!({ "remote": remote })).into_response()
 }
 
@@ -652,80 +883,165 @@ struct SyncRepo {
     url: String,
 }
 
-/// Sets up sync with a repo, or moves it to another one.
-async fn sync_repo(State(home): Shared, Json(r): Json<SyncRepo>) -> Response {
-    match tokio::task::spawn_blocking(move || sync::set_remote(&home, &r.url, false)).await {
-        Ok(Ok(remote)) => Json(json!({ "remote": remote })).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{e:#}") }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
-    }
+async fn sync_repo(State(home): Shared, Json(r): Json<SyncRepo>) -> Reply {
+    let remote = blocking(move || sync::set_remote(&home, &r.url, false))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({ "remote": remote })).into_response())
 }
 
 #[derive(Deserialize)]
 struct UpdateQuery {
-    /// Present to check GitHub now rather than reuse today's answer.
     now: Option<String>,
 }
 
-/// This version, the latest release (`null` when GitHub can't be reached) and, when
-/// that one is newer, `available`.
 async fn update_status(Query(q): Query<UpdateQuery>) -> Response {
     let now = q.now.is_some();
-    let latest = tokio::task::spawn_blocking(move || update::latest(now)).await.ok().flatten();
+    let latest = blocking(move || update::latest(now)).await.ok().flatten();
     let available = latest.clone().filter(|v| update::newer(v));
     Json(json!({ "current": update::CURRENT, "latest": latest, "available": available })).into_response()
 }
 
-/// Installs the latest release over this program, answers, then starts it in place.
-async fn update_now() -> Response {
-    match tokio::task::spawn_blocking(update::install).await {
-        Ok(Ok(exe)) => {
-            tokio::spawn(async move {
-                // Let the answer reach the board first.
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                let e = update::restart(&exe);
+async fn update_now(State(home): Shared) -> Reply {
+    // `can_restart` runs schtasks on Windows, so it waits off the async thread too.
+    let dir = home.dir.clone();
+    let (restart, installed) = blocking(move || (update::can_restart(&dir), update::install())).await?;
+    let exe = installed.map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if restart {
+        tokio::spawn(async move {
+            // Let the answer reach the board first.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Blocking: on Windows it waits for the service to stop this process.
+            if let Ok(e) = tokio::task::spawn_blocking(move || update::restart(&exe)).await {
                 eprintln!("kanzo: updated, but cannot restart: {e}");
-            });
-            Json(json!({ "restarting": true })).into_response()
-        }
-        Ok(Err(error)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error }))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+            }
+        });
+    }
+    Ok(Json(json!({ "restarting": restart })).into_response())
+}
+
+/// Windows doesn't stop the program when its console goes away: the service's conhost
+/// when the task is stopped, or the window the board was started in.
+#[cfg(windows)]
+fn exit_with_console() {
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    // SAFETY: room for one process id, as `count` says; it returns 0 without a console.
+    let attached = || unsafe { GetConsoleProcessList(&mut 0, 1) } != 0;
+    if attached() {
+        std::thread::spawn(move || {
+            while attached() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            std::process::exit(0);
+        });
     }
 }
 
-/// True when the program on `port` answers like a Kanzo board.
-async fn is_kanzo(port: u16) -> bool {
-    let probe = async {
-        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-        conn.write_all(b"GET /api/ping HTTP/1.0\r\nHost: localhost\r\n\r\n").await.ok()?;
-        let mut reply = String::new();
-        conn.read_to_string(&mut reply).await.ok()?;
-        Some(reply.ends_with("kanzo"))
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(2), probe).await.ok().flatten().unwrap_or(false)
+/// The installed app if there is one, or else a browser tab. An app opens the address it was
+/// installed from, so only on the default port, where that's this board.
+fn open_board(url: &str, port: u16) {
+    let app = cfg!(target_os = "macos")
+        && port == crate::home::DEFAULT_PORT
+        && std::process::Command::new("open")
+            .args(["-a", "Kanzo"])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !app {
+        open_browser(url);
+    }
 }
 
 fn open_browser(url: &str) {
-    if cfg!(target_os = "macos") {
-        if std::process::Command::new("open").arg(url).spawn().is_err() {
-            eprintln!("Open {url} in your browser.");
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        let desktop = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+        if !desktop {
+            return;
         }
-        return;
-    }
-    // A board without a screen has nothing to open; the URL is already printed.
-    let desktop = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
-    if desktop && std::process::Command::new("xdg-open").arg(url).spawn().is_err() {
+        "xdg-open"
+    };
+    if std::process::Command::new(opener).arg(url).spawn().is_err() {
         eprintln!("Open {url} in your browser.");
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     #[test]
+    fn changelog_is_for_this_version() {
+        let heading = format!("## {}", update::CURRENT);
+        assert!(
+            CHANGELOG.lines().next() == Some(heading.as_str()),
+            "CHANGELOG.md should start with the notes for this release"
+        );
+    }
+
+    #[test]
+    fn changelog_links_each_change() {
+        for line in CHANGELOG.lines().filter(|l| l.starts_with("- ")) {
+            assert!(
+                line.ends_with(')') && line.contains("](https://github.com/emanuele-em/kanzo/"),
+                "should end with a link to its pull request or commit, after any `thanks @name`: {line}"
+            );
+        }
+    }
+
+    /// The status of asking a board to open `path`, from `from`.
+    async fn open_from(home: &Home, from: Option<IpAddr>, path: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let guard = Arc::new(Guard::new(port, Ipv4Addr::LOCALHOST.into(), Net::Sharing, Vec::new()));
+        let mut app = router(home.clone(), guard, CancellationToken::new());
+        if let Some(ip) = from {
+            app = app.layer(Extension(ConnectInfo(SocketAddr::new(ip, 1))));
+        }
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let body = json!({ "path": path }).to_string();
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!(
+            "POST /api/open HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        conn.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        conn.read_to_string(&mut reply).await.unwrap();
+        reply.split(' ').nth(1).unwrap().to_string()
+    }
+
+    #[test]
+    fn only_this_computer_opens_a_file_and_only_a_file() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut home = Home::open(tmp.path().to_path_buf()).unwrap();
+            home.config.editor = Some("true".into());
+            let file = tmp.path().join("notes.md");
+            std::fs::write(&file, "").unwrap();
+            let file = file.to_str().unwrap();
+
+            let guest = Some(IpAddr::from([192, 168, 1, 9]));
+            assert_eq!(open_from(&home, guest, file).await, "403");
+            assert_eq!(open_from(&home, None, "notes.md").await, "400");
+            assert_eq!(open_from(&home, None, tmp.path().to_str().unwrap()).await, "400");
+            assert_eq!(open_from(&home, None, &format!("{file}.missing")).await, "400");
+            #[cfg(unix)]
+            assert_eq!(open_from(&home, None, file).await, "200");
+        });
+    }
+
+    #[test]
     fn hosts() {
-        let local = Guard { port: 4242, lan: false, names: vec![], hosts: vec![] };
+        let local = Guard::new(4242, Ipv4Addr::LOCALHOST.into(), Net::Private, Vec::new());
         for ok in ["localhost", "localhost:4242", "127.0.0.1:4242", "[::1]:4242", "LOCALHOST:4242"] {
             assert!(local.allows(ok), "{ok}");
         }
@@ -733,7 +1049,8 @@ mod tests {
             assert!(!local.allows(bad), "{bad}");
         }
 
-        let lan = Guard { port: 4242, lan: true, names: vec!["pi".into(), "pi.local".into()], hosts: vec![] };
+        let lan = Guard::new(4242, Ipv4Addr::LOCALHOST.into(), Net::Sharing, Vec::new());
+        lan.names.set(vec!["pi".into(), "pi.local".into()]).unwrap();
         for ok in ["localhost:4242", "192.168.1.5:4242", "[fe80::1]:4242", "pi.local:4242", "pi:4242", "PI.LOCAL."] {
             assert!(lan.allows(ok), "{ok}");
         }
@@ -741,7 +1058,11 @@ mod tests {
             assert!(!lan.allows(bad), "{bad}");
         }
 
-        let proxied = Guard { port: 4242, lan: false, names: vec![], hosts: vec!["box.tail1.ts.net".into()] };
+        lan.set(Net::Private);
+        assert!(!lan.allows("192.168.1.5:4242"));
+        assert_eq!(lan.address(), IpAddr::from(Ipv4Addr::LOCALHOST));
+
+        let proxied = Guard::new(4242, Ipv4Addr::LOCALHOST.into(), Net::Private, vec!["box.tail1.ts.net".into()]);
         for ok in ["box.tail1.ts.net", "BOX.tail1.ts.net:443", "box.tail1.ts.net.", "localhost:4242"] {
             assert!(proxied.allows(ok), "{ok}");
         }

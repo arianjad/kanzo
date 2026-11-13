@@ -1,14 +1,12 @@
-//! `kanzo export`: the whole board as Markdown or JSON, readable without Kanzo.
-
 use std::fmt::Write as _;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::home::Home;
-use crate::store::short_time;
-use crate::store::{Comment, Project, Store, Task};
+use crate::share::Net;
+use crate::store::{self, Comment, Project, Store, Task, short_time};
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Format {
@@ -37,9 +35,9 @@ struct TaskOut {
     title: String,
     description: String,
     tags: Vec<String>,
-    /// Work for a person, which agents leave alone.
+    url: String,
     human: bool,
-    /// Paths of the images attached to the task and its comments.
+    waits_on: Vec<String>,
     images: Vec<String>,
     status: String,
     created_at: String,
@@ -48,14 +46,16 @@ struct TaskOut {
 }
 
 impl TaskOut {
-    fn new(task: Task, comments: Vec<Comment>, images: Vec<String>) -> Self {
+    fn new(task: Task, comments: Vec<Comment>, images: Vec<String>, waits_on: Vec<String>) -> Self {
         Self {
             key: task.key(),
             id: task.id,
             title: task.title,
             description: task.description,
             tags: task.tags,
+            url: task.url,
             human: task.human,
+            waits_on,
             images,
             status: task.status,
             created_at: task.created_at,
@@ -66,8 +66,11 @@ impl TaskOut {
 }
 
 pub fn export(home: &Home, format: Format, project: Option<&str>, output: Option<&Path>) -> Result<()> {
+    if let Net::Joined(host) = Net::load(home) {
+        bail!("This computer uses the board at {host}: run kanzo export on that computer, or kanzo leave first.");
+    }
     let store = home.store()?;
-    let board = collect(&store, project, &home.dir.join("images"))?;
+    let board = collect(&store, project, &home.images())?;
     let text = match format {
         Format::Json => serde_json::to_string_pretty(&board)? + "\n",
         Format::Markdown => markdown(&board),
@@ -94,7 +97,8 @@ fn collect(store: &Store, only: Option<&str>, images: &Path) -> Result<Board> {
         for task in store.list_tasks(Some(project.id), None)? {
             let comments = store.list_comments(task.id)?;
             let paths = store.list_images(task.id)?.into_iter().map(|i| images.join(i.file).display().to_string());
-            tasks.push(TaskOut::new(task, comments, paths.collect()));
+            let waits = store.task_links(task.id, false)?.into_iter().map(|t| format!("{}#{}", t.project, t.id));
+            tasks.push(TaskOut::new(task, comments, paths.collect(), waits.collect()));
         }
         out.push(ProjectOut { project, tasks });
     }
@@ -113,9 +117,9 @@ fn markdown(board: &Board) -> String {
             p.project.slug,
             p.project.open,
             p.project.total,
-            if p.project.total == 1 { "task" } else { "tasks" }
+            store::tasks(p.project.total)
         );
-        // Columns in board order, then any status no longer in the config.
+        // Tasks can keep a status that is no longer in the config.
         let mut statuses = board.statuses.clone();
         for t in &p.tasks {
             if !statuses.contains(&t.status) {
@@ -142,6 +146,12 @@ fn markdown(board: &Board) -> String {
                 }
                 if !t.tags.is_empty() {
                     let _ = writeln!(md, "Tags: {}.", t.tags.join(", "));
+                }
+                if !t.waits_on.is_empty() {
+                    let _ = writeln!(md, "Waits on: {}.", t.waits_on.join(", "));
+                }
+                if !t.url.is_empty() {
+                    let _ = writeln!(md, "URL: <{}>", t.url);
                 }
                 if !t.images.is_empty() {
                     let _ = writeln!(md, "Images: {}.", t.images.join(", "));
@@ -178,12 +188,15 @@ mod tests {
         store.add_comment(t.id, "claude-code", "Found it\nin auth.rs", &[]).unwrap();
         let done = store.create_task(api.id, "Old work", "").unwrap();
         store.move_task(done.id, "done", None).unwrap();
+        let waits = store::TaskPatch { waits_on: Some(done.key()), ..Default::default() };
+        store.update_task(t.id, waits, None).unwrap();
 
         let board = collect(&store, None, Path::new("/k/images")).unwrap();
         let md = markdown(&board);
         assert!(md.contains("## API `api` ([me/api](https://github.com/me/api))"), "{md}");
         assert!(md.contains("### todo\n\n#### api#1 Fix login"), "{md}");
         assert!(md.contains("Steps:\n1. log in"), "{md}");
+        assert!(md.contains("Waits on: api#2."), "{md}");
         assert!(md.contains("- **claude-code**, ") && md.contains("Found it\n  in auth.rs"), "{md}");
         assert!(md.contains("### done\n\n#### api#2 Old work"), "{md}");
         assert!(md.contains("## Web `web`"), "{md}");
@@ -192,10 +205,28 @@ mod tests {
         assert_eq!(json["statuses"][0], "todo");
         assert_eq!(json["projects"][0]["slug"], "api");
         assert_eq!(json["projects"][0]["tasks"][0]["key"], "api#1");
+        assert_eq!(json["projects"][0]["tasks"][0]["waits_on"][0], "api#2");
         assert_eq!(json["projects"][0]["tasks"][0]["comments"][0]["author"], "claude-code");
 
         let only = collect(&store, Some("web"), Path::new("/k/images")).unwrap();
         assert_eq!(only.projects.len(), 1);
         assert!(collect(&store, Some("nope"), Path::new("/k/images")).is_err());
+    }
+
+    #[test]
+    fn refuses_a_joined_board() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::open(tmp.path().to_path_buf()).unwrap();
+        home.store().unwrap().create_project("local", "Local", None).unwrap();
+        let out = tmp.path().join("board.json");
+
+        std::fs::write(home.dir.join("network"), "join 192.168.0.12:4242\n").unwrap();
+        let err = export(&home, Format::Json, None, Some(&out)).unwrap_err().to_string();
+        assert!(err.contains("192.168.0.12:4242") && err.contains("kanzo leave"), "{err}");
+        assert!(!out.exists());
+
+        std::fs::write(home.dir.join("network"), "share\n").unwrap();
+        export(&home, Format::Json, None, Some(&out)).unwrap();
+        assert!(std::fs::read_to_string(&out).unwrap().contains("\"slug\": \"local\""));
     }
 }

@@ -1,15 +1,13 @@
-//! `kanzo service`: run the board in the background, started at login.
-//! A LaunchAgent on macOS, a systemd user unit on Linux (a Raspberry Pi, an old laptop).
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::home::Home;
+use crate::home::{Home, output};
 
 const LABEL: &str = "com.github.emanuele-em.kanzo";
 const UNIT: &str = "kanzo.service";
+const TASK: &str = "Kanzo";
 
 pub fn install(home: &Home) -> Result<()> {
     let exe = std::env::current_exe().context("cannot find the kanzo program")?;
@@ -17,8 +15,10 @@ pub fn install(home: &Home) -> Result<()> {
         install_launchd(home, &exe)
     } else if cfg!(target_os = "linux") {
         install_systemd(home, &exe)
+    } else if cfg!(windows) {
+        install_task(home, &exe)
     } else {
-        bail!("kanzo service supports macOS and Linux; start `kanzo --no-open` with your own service manager")
+        bail!("kanzo service supports macOS, Linux and Windows; start `kanzo --no-open` with your own service manager")
     }
 }
 
@@ -27,18 +27,20 @@ pub fn uninstall() -> Result<()> {
         uninstall_launchd()
     } else if cfg!(target_os = "linux") {
         uninstall_systemd()
+    } else if cfg!(windows) {
+        uninstall_task()
     } else {
-        bail!("kanzo service supports macOS and Linux")
+        bail!("kanzo service supports macOS, Linux and Windows")
     }
 }
 
-/// Restarts the service, if it's installed, so it runs a newly installed Kanzo; false
-/// when there's none.
 pub fn restart() -> Result<bool> {
     if cfg!(target_os = "macos") && plist_path()?.exists() {
         run("launchctl", &["kickstart", "-k", &format!("{}/{LABEL}", launchd_domain()?)])?;
     } else if cfg!(target_os = "linux") && unit_path()?.exists() {
         run("systemctl", &["--user", "restart", UNIT])?;
+    } else if cfg!(windows) && task_exists() {
+        restart_task()?;
     } else {
         return Ok(false);
     }
@@ -49,24 +51,16 @@ fn home_dir() -> Result<PathBuf> {
     dirs::home_dir().context("cannot find your home folder")
 }
 
-/// Runs a command and fails with its own error output.
 fn run(cmd: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new(cmd).args(args).output().with_context(|| format!("cannot run {cmd}"))?;
-    if !out.status.success() {
-        bail!("{cmd} {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
+    output(Command::new(cmd).args(args)).map(drop)
 }
-
-// macOS
 
 fn plist_path() -> Result<PathBuf> {
     Ok(home_dir()?.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
 }
 
 fn launchd_domain() -> Result<String> {
-    let uid = Command::new("id").arg("-u").output().context("cannot run id -u")?;
-    Ok(format!("gui/{}", String::from_utf8_lossy(&uid.stdout).trim()))
+    Ok(format!("gui/{}", output(Command::new("id").arg("-u"))?))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -137,8 +131,6 @@ fn uninstall_launchd() -> Result<()> {
     Ok(())
 }
 
-// Linux
-
 fn unit_path() -> Result<PathBuf> {
     let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -147,7 +139,6 @@ fn unit_path() -> Result<PathBuf> {
     Ok(config.join("systemd/user").join(UNIT))
 }
 
-/// Quotes one argument for a systemd `ExecStart=` line.
 fn systemd_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
 }
@@ -199,6 +190,105 @@ fn uninstall_systemd() -> Result<()> {
     Ok(())
 }
 
+/// cmd outlives this process, which may be the board. `ping` waits 3 s for the port to be
+/// let go, as `timeout` needs a console. `/end` stops conhost; the board then exits with
+/// its console (see `web::exit_with_console`).
+fn restart_task() -> Result<()> {
+    let line = format!("schtasks /end /tn {TASK} & ping -n 4 127.0.0.1 >nul & schtasks /run /tn {TASK}");
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/c", &line]);
+    // A console of its own (CREATE_NO_WINDOW): the board's goes away with `/end`, and
+    // takes the processes in it along.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    output(&mut cmd).context("cannot restart the Kanzo task")?;
+    Ok(())
+}
+
+pub fn is_task_board(dir: &Path) -> bool {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    args == ["--no-open".into(), "--home".into(), dir.as_os_str().to_owned()] && task_exists()
+}
+
+fn task_exists() -> bool {
+    output(Command::new("schtasks").args(["/query", "/tn", TASK])).is_ok()
+}
+
+/// Runs in the user's session so it can use their saved git credentials, through
+/// `conhost --headless` so it has no window. S4U has no window either, but can't read
+/// Credential Manager and needs an elevated shell.
+fn task(exe: &Path, dir: &Path, user: &str) -> String {
+    let esc = |s: &str| xml_escape(s).replace('"', "&quot;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger><UserId>{user}</UserId></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType></Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
+  </Settings>
+  <Actions>
+    <Exec><Command>conhost.exe</Command><Arguments>--headless {exe} --no-open --home {dir}</Arguments></Exec>
+  </Actions>
+</Task>
+"#,
+        user = esc(user),
+        exe = esc(&format!("\"{}\"", exe.display())),
+        dir = esc(&format!("\"{}\"", dir.display())),
+    )
+}
+
+/// Not `whoami`, which prints in the console's code page, nor %USERDOMAIN%, which is
+/// WORKGROUP over SSH.
+fn account() -> Result<String> {
+    let name =
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Security.Principal.WindowsIdentity]::GetCurrent().Name";
+    let user = output(Command::new("powershell").args(["-NoProfile", "-Command", name]))
+        .context("cannot find your Windows account")?;
+    if user.is_empty() {
+        bail!("cannot find your Windows account");
+    }
+    Ok(user)
+}
+
+fn install_task(home: &Home, exe: &Path) -> Result<()> {
+    let user = account()?;
+    let xml = std::env::temp_dir().join("kanzo-task.xml");
+    // schtasks reads the XML as UTF-16, as the declaration says.
+    let utf16: Vec<u8> =
+        std::iter::once(0xFEFF).chain(task(exe, &home.dir, &user).encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&xml, utf16).with_context(|| format!("cannot write {}", xml.display()))?;
+    let created = run("schtasks", &["/create", "/tn", TASK, "/xml", &xml.to_string_lossy(), "/f"]);
+    let _ = std::fs::remove_file(&xml);
+    created?;
+    // Restart rather than start, so a changed path or data folder takes effect.
+    restart_task()?;
+    println!(
+        "Kanzo now starts at login and is running at http://localhost:{}\n\
+         It has no window and no log; to see its errors, run `kanzo service uninstall`, then `kanzo --no-open`.",
+        home.config.port
+    );
+    Ok(())
+}
+
+fn uninstall_task() -> Result<()> {
+    if !task_exists() {
+        println!("The Kanzo task was not installed.");
+        return Ok(());
+    }
+    let _ = Command::new("schtasks").args(["/end", "/tn", TASK]).output();
+    run("schtasks", &["/delete", "/tn", TASK, "/f"])?;
+    println!("Removed the Kanzo task; the board no longer starts at login.");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +313,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn task_quotes_paths() {
+        let text = task(Path::new(r"C:\Users\a&b\.cargo\bin\kanzo.exe"), Path::new(r"C:\Users\a&b\kanzo"), r"pc\a&b");
+        assert!(
+            text.contains(
+                r"<Arguments>--headless &quot;C:\Users\a&amp;b\.cargo\bin\kanzo.exe&quot; --no-open --home &quot;C:\Users\a&amp;b\kanzo&quot;</Arguments>"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(r"<UserId>pc\a&amp;b</UserId>"));
     }
 }
