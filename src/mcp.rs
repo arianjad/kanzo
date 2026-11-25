@@ -37,8 +37,9 @@ macro_rules! instructions {
             $whose,
             " machine, for all their projects. Tasks look like api#12. ",
             $project,
-            " Keep it current unasked: doing when you start a task, comments on what you did, review when you \
-             finish or get stuck, url for a PR you opened. On review, comment how to resume this session. Leave done and human tasks to the user. \
+            " Keep it current unasked: doing when you start a task, comments on what you did, done when the work \
+             is finished and checked, review when the user must look or you get stuck, url for a PR you opened. On review, comment how to \
+             resume this session. Leave human tasks to the user. \
              Link files as [name](file:///path)."
         )
     };

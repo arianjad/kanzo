@@ -105,7 +105,8 @@ codex mcp add kanzo -- kanzo mcp                 # Codex
 
 - 根据所在仓库的 git remote 找到项目；可以在项目的 ⋯ 菜单中关联更多仓库；
 - 把卡片移到 `doing`，并在工作时发表评论；
-- 到 `review` 时，在评论中说明如何恢复它的会话。
+- 工作完成并检查后，把卡片移到 `done`；
+- 需要你查看或遇到阻碍时，把卡片移到 `review`，并在评论中说明如何恢复它的会话。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/task-dark.jpg">

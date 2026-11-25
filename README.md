@@ -105,7 +105,8 @@ Then ask: *"take the next task from kanzo and do it."* The agent:
 
 - finds the project from the git remote of its repo; link more repos from the project's ⋯ menu;
 - moves the card to `doing` and comments as it works;
-- on `review`, comments how to resume its session.
+- moves it to `done` when the work is finished and checked;
+- moves it to `review` when you need to look or it gets stuck, and comments how to resume its session.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/task-dark.jpg">
